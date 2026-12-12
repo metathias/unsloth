@@ -97,8 +97,12 @@ def _json_object_refused_for_schema(
     return "response_format" in text and "json_schema" in text
 
 
-# launch-time windows are absent from catalogues; custom covers unregistered self-hosted servers.
-_SERVED_WINDOW_PROVIDERS = frozenset({"vllm", "llama_cpp", "custom", "ollama"})
+# launch-time windows are absent from catalogues; custom covers unregistered self-hosted servers;
+# a peer Unsloth Studio serves its resident model's window like any self-hosted server.
+_SERVED_WINDOW_PROVIDERS = frozenset({"vllm", "llama_cpp", "custom", "ollama", "unsloth_studio"})
+# The marker every /v1/models entry of a peer Studio carries; a connection to one may be named
+# llama_cpp or unsloth_studio, so the entry, not the connection, says whose window this is.
+_STUDIO_OWNED_BY = "unsloth-studio"
 # Hosted providers whose model listing carries each model's window; needs the saved key.
 _CATALOG_WINDOW_PROVIDERS = frozenset({"anthropic", "openrouter", "gemini"})
 # refresh within one or two turns to detect server restarts.
@@ -7870,6 +7874,13 @@ class ExternalProviderClient:
         # a single-model llama-server serves its only model for any requested id.
         entry = matched or (entries[0] if len(entries) == 1 else None)
         if entry is None:
+            # A peer Studio resolves an id its listing does not carry (a dropped or stale repo
+            # prefix) to its resident model, so the resident window is the window its chat fits.
+            entry = next(
+                (e for e in entries if e.get("owned_by") == _STUDIO_OWNED_BY and _listed_window(e)),
+                None,
+            )
+        if entry is None:
             return None
         window = _reported_window(entry)
         parent = entry.get("parent")
@@ -7880,6 +7891,9 @@ class ExternalProviderClient:
             return await self._read_lmstudio_loaded_window(model)
         if window is not None:
             return window
+        if entry.get("owned_by") == _STUDIO_OWNED_BY or self.provider_type == "unsloth_studio":
+            # A peer Studio advertises its resident model's running window as context_length.
+            return _listed_window(entry)
         if entry.get("owned_by") != "llamacpp":
             # A gateway listing one other model may still accept this id: its window is not ours.
             listed = _listed_window(entry) if matched is not None else None
