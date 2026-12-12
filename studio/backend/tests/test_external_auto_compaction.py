@@ -462,6 +462,58 @@ def test_a_custom_connection_to_vllm_compacts_to_max_model_len():
     assert len(_truncations(chunks)) == 1
 
 
+def test_an_unsloth_studio_connection_compacts_to_the_peers_served_window():
+    peer = _served(
+        models = [{"id": "a-model", "owned_by": "unsloth-studio", "context_length": 8_192}]
+    )
+    chunks, sent = _proxy(
+        "unsloth_studio", _long_chat(), handler = peer, context_overflow = "truncate_oldest"
+    )
+    assert len(sent["messages"]) < len(_long_chat())
+    assert sent["messages"][-1]["content"] == "latest question"
+    assert _fits(sent, 8_192)
+    [truncation] = _truncations(chunks)
+    assert truncation["fits"] is True
+
+
+def test_an_unsloth_studio_peer_under_a_llama_cpp_connection_compacts_to_its_window():
+    # The LAN connector case: a peer Studio added as a llama.cpp server still carries the
+    # Studio marker on its entries, and the saved connection names the model without the
+    # repo prefix the peer advertises. The peer answers that id with its resident model,
+    # so its running window is what the chat must fit.
+    peer = _served(
+        models = [
+            {
+                "id": "gbuzhf/Qwen4-35B-A3B",
+                "owned_by": "unsloth-studio",
+                "context_length": 8_192,
+            },
+            {"id": "unsloth/flint-v1.1-GGUF", "owned_by": "unsloth-studio"},
+        ]
+    )
+    chunks, sent = _proxy(
+        "llama_cpp",
+        _long_chat(),
+        handler = peer,
+        model = "Qwen4-35B-A3B",
+        context_overflow = "truncate_oldest",
+    )
+    assert len(sent["messages"]) < len(_long_chat())
+    assert sent["messages"][-1]["content"] == "latest question"
+    assert _fits(sent, 8_192)
+    [truncation] = _truncations(chunks)
+    assert truncation["fits"] is True
+
+
+def test_an_unsloth_studio_peer_without_a_listed_window_keeps_the_whole_chat():
+    peer = _served(models = [{"id": "a-model", "owned_by": "unsloth-studio"}])
+    chunks, sent = _proxy(
+        "unsloth_studio", _long_chat(), handler = peer, context_overflow = "truncate_oldest"
+    )
+    assert len(sent["messages"]) == len(_long_chat())
+    assert _truncations(chunks) == []
+
+
 def test_a_lora_adapter_uses_its_base_model_window():
     vllm = _served(
         models = [
