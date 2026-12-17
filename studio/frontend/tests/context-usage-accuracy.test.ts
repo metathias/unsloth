@@ -424,3 +424,29 @@ test("a count smaller than its own estimate scales the estimate down instead of 
   empty[3] = { ...empty[3], metadata: { contextUsage: { ...usage(19_000, CLOUD), messageCount: 20, estimatedTokens: 51_000 } } };
   assert.equal(branchContextUsage(empty, CLOUD, null, null)?.totalTokens, 1);
 });
+
+test("a stale anchor's real post-turn context is priced over the whole-branch calibration", () => {
+  // A peer reports a real post-turn context (contextTokens). When a newer message makes that
+  // anchor stale, the bar must still price the real context -- which already reflects every
+  // compaction -- plus only the messages added since, instead of climbing on the whole-branch
+  // estimate a stale calibration would otherwise drive from.
+  const branch = [
+    row("u1", "user", 1, "x".repeat(40)),
+    row("a1", "assistant", 2, "y".repeat(40), {
+      contextUsage: { ...usage(300, CLOUD), contextTokens: 300, messageCount: 2 },
+    }),
+    row("u2", "user", 3, "x".repeat(40)),
+    row("a2", "assistant", 4, "y".repeat(40), {
+      contextUsage: { ...usage(500, CLOUD), contextTokens: 480, messageCount: 99, estimatedTokens: 40 },
+    }),
+  ] as never;
+  // a1 is the current anchor (real context 300); a2 is stale (messageCount 99) and only
+  // calibrates toward 480. The bar prices a1's real context plus u2+a2 (20), not the 480.
+  assert.deepEqual(branchContextUsage(branch, CLOUD, null, null), {
+    promptTokens: 320,
+    completionTokens: 0,
+    totalTokens: 320,
+    cachedTokens: 0,
+    estimated: true,
+  });
+});

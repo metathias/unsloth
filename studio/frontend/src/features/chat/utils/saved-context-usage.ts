@@ -157,6 +157,19 @@ export function branchContextUsage(
       calibration = { context, estimated: usage.estimatedTokens };
     }
   });
+  // A stale anchor's real post-turn context is the better base: it already reflects every
+  // compaction, while calibration's whole-branch formula re-counts messages the model no
+  // longer sees and so climbs past the window. Only the messages added since the anchor are
+  // left to price; calibration keeps the stale whole-branch role when no real count exists.
+  if (anchor >= 0 && anchor !== branch.length - 1) {
+    const anchored = branch[anchor].metadata?.contextUsage as BranchContextUsage | undefined;
+    const real = anchored?.contextTokens;
+    if (typeof real === "number" && Number.isFinite(real) && real >= 0) {
+      return estimatedUsage(
+        Math.max(1, Math.round(real + (branchTokenEstimate(branch.slice(anchor + 1)) ?? 0))),
+      );
+    }
+  }
   if (calibration) {
     const { context, estimated } = calibration;
     const now = branchTokenEstimate(branch) ?? 0;

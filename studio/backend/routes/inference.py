@@ -33067,6 +33067,48 @@ class _ExternalCompactionPlan:
     )
 
 
+# A peer's tokenizer can run far leaner than the conservative estimate on dense code, JSON or
+# CJK, so the auto-compaction trigger counts high and fires early. These record the peer's real
+# prompt_tokens against the estimate its body was planned from, keep an EMA of the measured
+# ratio per model, and the trigger scales by it. The ratio is clamped to "the estimate never
+# under-counts": a drifted tool-loop body cannot push calibration past firing earlier than before.
+_COUNT_RATIO: dict[str, float] = {}
+_PENDING_ESTIMATE: dict[str, int] = {}
+
+
+def note_external_count_estimate(model: str, estimate: int) -> None:
+    """Remember the conservative count a planned body was made from, awaiting its real count."""
+    if estimate > 0:
+        _PENDING_ESTIMATE[model] = estimate
+
+
+def note_external_count_actual(model: str, actual: int) -> None:
+    """Fold one peer's real prompt_tokens into that model's measured estimate ratio."""
+    estimate = _PENDING_ESTIMATE.pop(model, None)
+    if not estimate or actual <= 0:
+        return
+    ratio = min(1.0, max(0.35, actual / estimate))
+    previous = _COUNT_RATIO.get(model)
+    _COUNT_RATIO[model] = ratio if previous is None else round(0.6 * previous + 0.4 * ratio, 4)
+
+
+def external_count_ratio(model: str) -> float:
+    """The measured real-to-estimate ratio for a model; 1.0 until the peer has reported once."""
+    return _COUNT_RATIO.get(model, 1.0)
+
+
+def _note_peer_usage(model: str, line: str) -> None:
+    """Record a streamed usage-only chunk's real prompt_tokens for the calibration above."""
+    try:
+        obj = json.loads(line[len("data:"):].strip())
+    except Exception:  # noqa: BLE001 -- a malformed chunk must not break the stream
+        return
+    usage = obj.get("usage") if isinstance(obj, dict) else None
+    actual = usage.get("prompt_tokens") if isinstance(usage, dict) else None
+    if isinstance(actual, int) and not isinstance(actual, bool) and actual > 0:
+        note_external_count_actual(model, actual)
+
+
 def _plan_external_compaction(
     messages: list[dict],
     payload,
@@ -33121,7 +33163,12 @@ def _plan_external_compaction(
         else messages
     )
     plan.cut = plan.covered
-    over = plan.budget is not None and count(plan.current) > plan.budget
+    model_key = str(payload.external_model or payload.model)
+    current_count = count(plan.current)
+    # The conservative estimate runs hot on dense code and CJK; scale it by this peer's measured
+    # real-to-estimate ratio so the trigger fires near the budget instead of well before it.
+    note_external_count_estimate(model_key, current_count)
+    over = plan.budget is not None and current_count * external_count_ratio(model_key) > plan.budget
     cut_off = force != "manual" and cloud_compaction.summary_was_cut_off(
         thread_id, payload.external_model or payload.model
     )
@@ -34992,8 +35039,13 @@ async def _proxy_to_external_provider(
                     for event in progress_events:
                         yield event
                     continue
+                # Calibrate the trigger: the peer's real prompt_tokens for the body this request
+                # planned, against the conservative estimate it was made from.
+                _usage_only = _is_openai_usage_only_sse(line)
+                if _usage_only:
+                    _note_peer_usage(model, line)
                 # Providers always send usage; hide the usage-only chunk unless the caller opted in.
-                if not _wants_stream_usage(payload) and _is_openai_usage_only_sse(line):
+                if not _wants_stream_usage(payload) and _usage_only:
                     continue
                 if not _ui_events and is_ui_control_sse_line(line):
                     if _drop_keepalive.due():

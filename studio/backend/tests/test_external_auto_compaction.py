@@ -1050,3 +1050,20 @@ def test_the_probed_template_controls_are_the_ones_sent(
     assert ep_mod.llama_cpp_template_controls(
         enable_thinking, reasoning_effort, preserve_thinking
     ) == tuple(sorted(sent.items()))
+
+
+def test_the_compaction_trigger_is_calibrated_against_a_peers_real_counts():
+    # The conservative estimate runs hot on dense code and CJK, so the trigger scales it by the
+    # peer's measured real-to-estimate ratio and fires near the budget instead of well before it.
+    assert ri.external_count_ratio("calibrated-model") == 1.0  # until the peer reports once
+    ri.note_external_count_estimate("calibrated-model", 1000)
+    ri.note_external_count_actual("calibrated-model", 650)  # the peer counts 65% of the estimate
+    assert ri.external_count_ratio("calibrated-model") == 0.65
+    # A drifted, larger body cannot push the ratio past one: the estimate never under-counts.
+    ri.note_external_count_estimate("calibrated-model", 100)
+    ri.note_external_count_actual("calibrated-model", 900)
+    assert ri.external_count_ratio("calibrated-model") == 0.79  # 0.6 * 0.65 + 0.4 * 1.0
+    # A real count with no pending estimate is ignored, and an unmeasured model stays at one.
+    ri.note_external_count_actual("orphan-model", 500)
+    assert ri.external_count_ratio("orphan-model") == 1.0
+    assert ri.external_count_ratio("never-seen") == 1.0
