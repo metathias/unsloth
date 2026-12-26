@@ -57,6 +57,9 @@ _TEMPLATE_APPLYING_PROVIDERS = frozenset({"vllm", "llama_cpp", "ollama", "custom
 
 # only vLLM and llama.cpp document both continuation flags on /v1/chat/completions.
 CONTINUATION_FLAG_PROVIDERS = frozenset({"vllm", "llama_cpp", "unsloth_studio"})
+# Brilliance/Radiance reads both continuation flags too (oai.cpp), so a recognized radiance engine
+# gets them even over a `custom` connection; the engine, not the provider type, says so.
+_CONTINUATION_FLAG_ENGINES = frozenset({"radiance"})
 
 # Custom may reject include_usage, so it is left out (request_usage opts in).
 _USAGE_STREAM_OPTION_PROVIDERS = frozenset(
@@ -2081,10 +2084,15 @@ class ExternalProviderClient:
             return
 
         # Both set: servers reject continuing while a generation prompt is asked for. Strict
-        # endpoints 400 on unknown fields, so only the two documented providers get it.
+        # endpoints 400 on unknown fields, so only the documented providers and recognized engines
+        # known to read the flags get them.
         _continue_body = (
             {"continue_final_message": True, "add_generation_prompt": False}
-            if continue_final_message and self.provider_type in CONTINUATION_FLAG_PROVIDERS
+            if continue_final_message
+            and (
+                self.provider_type in CONTINUATION_FLAG_PROVIDERS
+                or (self._engine is not None and self._engine.id in _CONTINUATION_FLAG_ENGINES)
+            )
             else {}
         )
 
@@ -2166,6 +2174,19 @@ class ExternalProviderClient:
         ):
             body["chat_template_kwargs"] = {"preserve_thinking": preserve_thinking}
 
+        # A recognized Radiance/Brilliance engine takes the effort word verbatim: its template owns
+        # the ladder (none/minimal/low/high/xhigh on this deployment) and the server maps "none" and
+        # "minimal" to thinking-off itself, so neither the alias table nor the low/medium/high filter
+        # of custom_reasoning_fields applies. An explicit reasoning_config still wins below.
+        _radiance_effort = (
+            self._engine is not None
+            and self._engine.id == "radiance"
+            and reasoning_effort is not None
+            and self.reasoning_config is None
+        )
+        if _radiance_effort:
+            body["reasoning_effort"] = str(reasoning_effort).strip().lower()
+
         # Kimi thinking is a top-level body field. kimi-k2-thinking is always on (ignore the toggle); kimi-k2.6
         # defaults on, can be disabled. `keep: all` preserves every chunk for the UI panel.
         if _is_kimi_k3(self.provider_type, model):
@@ -2198,7 +2219,7 @@ class ExternalProviderClient:
             # A value the provider does not list is an error there, so it sends its default instead.
             if body.get("reasoning_effort") not in provider_info["reasoning_effort_values"]:
                 body.pop("reasoning_effort", None)
-        elif provider_info.get("supports_chat_template_kwargs"):
+        elif provider_info.get("supports_chat_template_kwargs") and not _radiance_effort:
             controls = await self_hosted_template_controls(
                 self, self.provider_type, enable_thinking, reasoning_effort
             )
@@ -2212,9 +2233,10 @@ class ExternalProviderClient:
         elif self.provider_type == "lemonade":
             _apply_fastflowlm_reasoning_controls(body, enable_thinking, reasoning_effort)
         elif self.provider_type == "custom":
-            body.update(
-                custom_reasoning_fields(self.reasoning_config, enable_thinking, reasoning_effort)
-            )
+            if not _radiance_effort:
+                body.update(
+                    custom_reasoning_fields(self.reasoning_config, enable_thinking, reasoning_effort)
+                )
 
         # OpenRouter's `reasoning` gates thinking; `*_MANDATORY_REASONING_MODELS` routes 400 on explicit off.
         if self.provider_type == "openrouter":
@@ -2342,6 +2364,16 @@ class ExternalProviderClient:
                 from .http_stream import closing_response_lines
 
                 lines_gen = closing_response_lines(response)
+                # Brilliance names every body field it parsed but does not use; surfacing it turns
+                # silent field drops into a log line while tuning a connection.
+                ignored = response.headers.get("X-Radiance-Ignored-Fields")
+                if ignored:
+                    logger.info(
+                        "%s ignored request fields for model=%s: %s",
+                        self.provider_type,
+                        model,
+                        ignored,
+                    )
                 # Counters for OAI-compat streams: OpenRouter mid-stream errors are otherwise invisible server-side.
                 event_counts: dict[str, int] = {}
                 chosen_model: Optional[str] = None
