@@ -189,4 +189,4 @@ def identify(probe: Callable[[str], Any]) -> Optional[ServerEngine]:
     return None
 
 
-from . import engine_maya, engine_strata, engine_tabbyapi  # noqa: E402,F401
+from . import engine_maya, engine_radiance, engine_strata, engine_tabbyapi  # noqa: E402,F401

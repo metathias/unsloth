@@ -345,6 +345,28 @@ async def get_export_logs(
         )
 
 
+async def _maybe_run_post_export_hook(
+    request: Any, output_path: Optional[str]
+) -> Optional[str]:
+    """Run the request's post-export hook after a successful export; return its artifact path.
+
+    Failures are logged, never raised: the export itself already succeeded, and a missing
+    converter should not turn the whole response into a 4xx/5xx.
+    """
+    command = getattr(request, "rad_export_command", None)
+    if not command:
+        return None
+    from core.export.post_export_hook import run_post_export_hook
+
+    recipe = getattr(request, "rad_export_recipe", None)
+    ok, message, hook_output = await asyncio.to_thread(
+        run_post_export_hook, command, output_path, recipe
+    )
+    if not ok:
+        logger.warning("Post-export hook: %s", message)
+    return hook_output
+
+
 def _try_register_external_export(
     path: Path, *, refresh_index: bool = False
 ) -> tuple[bool, Optional[str]]:
@@ -364,11 +386,25 @@ def _try_register_external_export(
 
 
 def _export_details(
-    output_path: Optional[str], *, refresh_index: bool = False
+    output_path: Optional[str],
+    *,
+    refresh_index: bool = False,
+    hook_output: Optional[str] = None,
 ) -> Optional[Dict[str, Any]]:
     """Return relative export paths, keeping external absolute paths visible."""
     if not output_path:
         return None
+    details = _export_details_inner(output_path, refresh_index = refresh_index)
+    if hook_output:
+        # An extra artifact the post-export hook wrote (e.g. a Brilliance .rad); keep the
+        # absolute path so the listing survives wherever the hook wrote it.
+        return {**(details or {"output_path": output_path}), "hook_output": str(hook_output)}
+    return details
+
+
+def _export_details_inner(
+    output_path: Optional[str], refresh_index: bool = False
+) -> Optional[Dict[str, Any]]:
     try:
         from utils.paths.storage_roots import exports_root
 
@@ -612,11 +648,17 @@ async def export_merged_model(
         if not success:
             raise HTTPException(status_code = 400, detail = message)
 
+        hook_output = await _maybe_run_post_export_hook(request, output_path)
         return ExportOperationResponse(
             success = True,
             message = message,
             details = _with_drafter(
-                await asyncio.to_thread(_export_details, output_path, refresh_index = True),
+                await asyncio.to_thread(
+                    _export_details,
+                    output_path,
+                    refresh_index = True,
+                    hook_output = hook_output,
+                ),
                 output_path,
             ),
         )
@@ -679,11 +721,17 @@ async def export_base_model(
         if not success:
             raise HTTPException(status_code = 400, detail = message)
 
+        hook_output = await _maybe_run_post_export_hook(request, output_path)
         return ExportOperationResponse(
             success = True,
             message = message,
             details = _with_drafter(
-                await asyncio.to_thread(_export_details, output_path, refresh_index = True),
+                await asyncio.to_thread(
+                    _export_details,
+                    output_path,
+                    refresh_index = True,
+                    hook_output = hook_output,
+                ),
                 output_path,
             ),
         )
@@ -746,6 +794,7 @@ async def export_gguf(
         if not success:
             raise HTTPException(status_code = 400, detail = message)
 
+        hook_output = await _maybe_run_post_export_hook(request, output_path)
         if request.npu_q4nx and output_path:
             from core.inference.npu_local_models import EXPORT_SUBFOLDER, hidden_in_exports
 
@@ -754,9 +803,13 @@ async def export_gguf(
                 await asyncio.to_thread(_try_register_external_export, Path(output_path))
         if getattr(backend, "decision", None):
             details = await asyncio.to_thread(_decision_export_details, output_path)
+            if hook_output:
+                details = {**(details or {}), "hook_output": str(hook_output)}
         else:
             details = _with_drafter(
-                await asyncio.to_thread(_export_details, output_path, refresh_index = True),
+                await asyncio.to_thread(
+                    _export_details, output_path, refresh_index = True, hook_output = hook_output
+                ),
                 output_path,
             )
         return ExportOperationResponse(success = True, message = message, details = details)

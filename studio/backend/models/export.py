@@ -325,6 +325,13 @@ class ExportMergedModelRequest(ExportCommonOptions):
     reap: Optional[ReapOptions] = Field(
         None, description = "Prune MoE experts with REAP before exporting (off when omitted)."
     )
+    rad_export_command: Optional[List[str]] = Field(
+        None,
+        description = "After a successful export, also run this command as a post-export hook "
+        "(e.g. ['C:/Brilliance/tools/rad-export', SRC]) to convert the result into a "
+        "Radiance/Brilliance .rad container. The save directory is passed as SRC; the hook may "
+        "print 'UNSLOTH_HOOK_OUTPUT=<path>' to list an extra artifact with the export.",
+    )
 
     @field_validator("reap")
     @classmethod
@@ -339,6 +346,13 @@ class ExportBaseModelRequest(ExportCommonOptions):
 
     reap: Optional[ReapOptions] = Field(
         None, description = "Prune MoE experts with REAP before exporting (off when omitted)."
+    )
+    rad_export_command: Optional[List[str]] = Field(
+        None,
+        description = "After a successful merged 16-bit export, also run this command as a "
+        "post-export hook (e.g. ['C:/Brilliance/tools/rad-export', SRC]) to convert the result "
+        "into a Radiance/Brilliance .rad container. The save directory is passed as SRC; the hook "
+        "may print 'UNSLOTH_HOOK_OUTPUT=<path>' to list an extra artifact with the export.",
     )
 
 
@@ -401,6 +415,19 @@ class ExportGGUFRequest(BaseModel):
         False,
         description = "Also convert one Q4_0 / Q4_1 / Q4_K_M GGUF to FastFlowLM's Q4NX for the "
         "AMD Ryzen AI NPU, written to <save_directory>/npu-q4nx.",
+    )
+    rad_export_command: Optional[List[str]] = Field(
+        None,
+        description = "After a successful GGUF export, also run this command as a post-export hook "
+        "(e.g. ['C:/Brilliance/tools/rad-export', SRC, '--rad-convert', PATH]) to convert the "
+        "result into a Radiance/Brilliance .rad container. The save directory is passed as SRC; "
+        "the hook may print 'UNSLOTH_HOOK_OUTPUT=<path>' to list an extra artifact with the export.",
+    )
+    rad_export_recipe: Optional[str] = Field(
+        None,
+        max_length = 256,
+        description = "Recipe name or file for the post-export hook (rad-export --recipe); ignored "
+        "when rad_export_command is not set. Appended as --recipe RECIPE.",
     )
     reap: Optional[ReapOptions] = Field(
         None, description = "Prune MoE experts with REAP before converting (off when omitted)."

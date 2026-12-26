@@ -104,6 +104,9 @@ _SERVED_WINDOW_PROVIDERS = frozenset({"vllm", "llama_cpp", "custom", "ollama", "
 # The marker every /v1/models entry of a peer Studio carries; a connection to one may be named
 # llama_cpp or unsloth_studio, so the entry, not the connection, says whose window this is.
 _STUDIO_OWNED_BY = "unsloth-studio"
+# The marker Brilliance's /v1/models cards carry ("owned_by": "radiance"); its max_model_len is
+# the configured context, published cold and resident alike, so no further probe is needed.
+_RADIANCE_OWNED_BY = "radiance"
 # Hosted providers whose model listing carries each model's window; needs the saved key.
 _CATALOG_WINDOW_PROVIDERS = frozenset({"anthropic", "openrouter", "gemini"})
 # refresh within one or two turns to detect server restarts.
@@ -124,7 +127,7 @@ _served_windows: dict[tuple[str, str, str, str], tuple[float, Optional[int]]] = 
 # Gateway catalogue windows, display only: no include_usage (Mistral rejects it) and no max_tokens sizing.
 _listed_windows: dict[tuple[str, str, str, str], tuple[float, Optional[int]]] = {}
 _progress_servers: dict[tuple[str, str, str, str], tuple[float, bool]] = {}
-_PROMPT_PROGRESS_OWNERS = frozenset({"llamacpp", "strata"})
+_PROMPT_PROGRESS_OWNERS = frozenset({"llamacpp", "strata", "radiance"})
 _served_templates: dict[tuple[str, str, str, str], tuple[float, Optional[str]]] = {}
 _served_engines: dict[tuple[str, str, str], tuple[float, Optional[str], Optional[str]]] = {}
 _served_versions: dict[tuple[str, str], tuple[float, bool]] = {}
@@ -2088,15 +2091,18 @@ class ExternalProviderClient:
         if (
             self.provider_type == "custom"
             and self._engine is None
-            and any(
-                value is not None
-                for value in (
-                    top_k,
-                    min_p,
-                    repetition_penalty,
-                    enable_thinking,
-                    reasoning_effort,
-                    preserve_thinking,
+            and (
+                thread_id
+                or any(
+                    value is not None
+                    for value in (
+                        top_k,
+                        min_p,
+                        repetition_penalty,
+                        enable_thinking,
+                        reasoning_effort,
+                        preserve_thinking,
+                    )
                 )
             )
         ):
@@ -2266,6 +2272,13 @@ class ExternalProviderClient:
         # JSON mode / guided decoding; dropping `response_format` silently turns output into free prose.
         if response_format is not None:
             body["response_format"] = response_format
+
+        # A recognized local server (Radiance/Brilliance via engine_radiance) reads `session_id` as
+        # its request-scope key: the vision, prefix and tool-history caches stay keyed to the
+        # conversation across reconnects instead of to one HTTP connection. Only for engines known
+        # to read it; strict third-party endpoints would 400 on the unknown field.
+        if thread_id and self._engine is not None and self._engine.id == "radiance":
+            body["session_id"] = str(thread_id)[:256]
 
         if on_prompt is not None:
             on_prompt(body)
@@ -8034,6 +8047,10 @@ class ExternalProviderClient:
         if entry.get("owned_by") == _STUDIO_OWNED_BY or self.provider_type == "unsloth_studio":
             # A peer Studio advertises its resident model's running window as context_length.
             return _listed_window(entry)
+        if entry.get("owned_by") == _RADIANCE_OWNED_BY:
+            # A Brilliance card carries max_model_len (its configured context, cold or resident),
+            # read by _reported_window above; a cold card without it has no window to report yet.
+            return None
         if entry.get("owned_by") != "llamacpp":
             # A gateway listing one other model may still accept this id: its window is not ours.
             listed = _listed_window(entry) if matched is not None else None
