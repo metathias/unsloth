@@ -79,6 +79,10 @@ export interface ProviderModelInfo {
   vision?: boolean | null;
   /** Only Ollama's /api/tags reports these; absent is not the same as none. */
   capabilities?: string[] | null;
+  /** Only a multi-model server (Brilliance/Radiance) reports these; absent elsewhere. */
+  state?: string | null;
+  parent?: string | null;
+  root?: string | null;
 }
 
 export interface ProviderModelReasoningInfo {

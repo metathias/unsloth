@@ -34259,13 +34259,39 @@ async def _proxy_to_external_provider(
 
     # Always send defaults to FastFlowLM, which otherwise reuses the previous request's values.
     _always_send = managed is not None
-    _top_p_explicit = payload.top_p if _always_send or "top_p" in payload.model_fields_set else None
+
+    # A recognized Brilliance/Radiance engine carries its container's own sampling defaults;
+    # when the user set nothing, omit the field so the server's default_sampling applies instead
+    # of Studio's generic 0.6/0.95. Identify the engine once here (cached for a minute by
+    # served_engine) so the body-builder sees None and omits the field.
+    _radiance_container_defaults = False
+    if provider_type == "custom" and api_type == "chat_completions" and managed is None:
+        _eng, _ = await client.served_engine(model)
+        _radiance_container_defaults = _eng is not None and _eng.id == "radiance"
+
+    _top_p_explicit = (
+        payload.top_p
+        if _always_send
+        or "top_p" in payload.model_fields_set
+        or not _radiance_container_defaults
+        else None
+    )
     _top_k_explicit = payload.top_k if _always_send or "top_k" in payload.model_fields_set else None
     _min_p_explicit = payload.min_p if "min_p" in payload.model_fields_set else None
     _repetition_penalty_explicit = (
         payload.repetition_penalty
         if _always_send or "repetition_penalty" in payload.model_fields_set
         else None
+    )
+
+    _temperature_explicit = (
+        None
+        if (
+            (provider_type == "custom" and api_type == "responses")
+            or _radiance_container_defaults
+        )
+        and "temperature" not in payload.model_fields_set
+        else payload.temperature
     )
 
     # Same selector as local/Codex: omitted enabled_tools means all allowed built-ins; [] stays empty.
@@ -34758,13 +34784,7 @@ async def _proxy_to_external_provider(
 
     async def _stream():
         _provider_kwargs = dict(
-            temperature = (
-                None
-                if provider_type == "custom"
-                and api_type == "responses"
-                and "temperature" not in payload.model_fields_set
-                else payload.temperature
-            ),
+            temperature = _temperature_explicit,
             top_p = _top_p_explicit,
             # honor max_completion_tokens when max_tokens is absent to avoid provider defaults.
             max_tokens = _external_max_tokens,
