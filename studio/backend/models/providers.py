@@ -451,6 +451,18 @@ class ProviderModelInfo(BaseModel):
         None,
         description = "Per-model capability names (Ollama /api/tags: thinking, tools, vision, ...)",
     )
+    # Fleet fields a multi-model server (Brilliance/Radiance) carries on its /v1/models cards.
+    # Absent on every other provider; the UI shows them only when present.
+    state: Optional[str] = Field(
+        None,
+        description = "Fleet state of a multi-model server (cold, loading, resident, parked, ...)",
+    )
+    parent: Optional[str] = Field(
+        None, description = "Base model id this entry is an adapter or variant of, when any"
+    )
+    root: Optional[str] = Field(
+        None, description = "Container path on the server's machine, when the server reports it"
+    )
 
 
 class ProviderModelReasoningInfo(BaseModel):
@@ -501,6 +513,43 @@ class ProviderModelsRequest(ExtraHeadersMixin):
     base_url: Optional[str] = Field(
         None, description = "Custom base URL (overrides registry default)"
     )
+
+
+class ProviderFleetCommandRequest(ExtraHeadersMixin):
+    """Request to run one fleet command (load/unload/park) on a multi-model server's model.
+
+    Only a Brilliance/Radiance server answers this; every other provider refuses with 400."""
+
+    provider_id: Optional[str] = Field(
+        None, description = "Saved provider config whose stored key may be used"
+    )
+    provider_type: str = Field(..., description = "Provider type from the registry")
+    encrypted_api_key: Optional[str] = Field(
+        None,
+        description = "RSA-encrypted, base64-encoded API key (optional for local providers)",
+    )
+    base_url: Optional[str] = Field(
+        None, description = "Custom base URL (overrides registry default)"
+    )
+    model: str = Field(..., description = "Fleet model id to command (the /v1/models entry id)")
+    action: Literal["load", "unload", "park"] = Field(
+        ..., description = "Fleet command: load, unload, or park (page to host RAM/disk)"
+    )
+    wait: bool = Field(
+        False,
+        description = "load only: block until the model is resident instead of answering 202",
+    )
+
+
+class ProviderFleetCommandResult(BaseModel):
+    """Outcome of one fleet command; ok=False carries the server's own reason."""
+
+    ok: bool
+    state: Optional[str] = Field(
+        None, description = "Fleet state after the command (loading, unloading, resident, ...)"
+    )
+    status: Optional[int] = Field(None, description = "HTTP status the server answered, when any")
+    error: Optional[str] = Field(None, description = "Why the command was refused, when it was")
 
 
 class ProviderTestRequest(ExtraHeadersMixin):

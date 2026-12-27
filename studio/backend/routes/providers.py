@@ -74,6 +74,8 @@ from models.providers import (
     ModelCatalogResponse,
     ProviderCreate,
     ProviderCredentialMigration,
+    ProviderFleetCommandRequest,
+    ProviderFleetCommandResult,
     ProviderModelsRequest,
     ProviderModelCapabilityInfo,
     ProviderModelInfo,
@@ -1882,6 +1884,11 @@ async def list_provider_models(
                 or m.get("context_window"),
                 owned_by = m.get("owned_by"),
                 capabilities = _model_capability_names(m),
+                # Fleet fields only a multi-model server (Brilliance/Radiance) carries; every
+                # other provider answers None and the UI hides them.
+                state = m.get("state") if isinstance(m.get("state"), str) else None,
+                parent = m.get("parent") if isinstance(m.get("parent"), str) else None,
+                root = m.get("root") if isinstance(m.get("root"), str) else None,
             )
             for m in models
         ]
@@ -1896,6 +1903,104 @@ async def list_provider_models(
         ) from None
     finally:
         await client.close()
+
+
+@router.post("/models/fleet-command", response_model = ProviderFleetCommandResult)
+async def run_provider_fleet_command(
+    payload: ProviderFleetCommandRequest,
+    _current_subject: str = Depends(get_current_subject),
+    via_api_key: bool = Depends(authenticated_via_api_key),
+):
+    """
+    Run one fleet command (load/unload/park) on a multi-model server's model.
+
+    Only a Brilliance/Radiance server carries fleet admin routes; every other provider is
+    refused with 400 before any request leaves. The command itself is fail-soft: a refusal
+    from the server (pinned, busy, no admin rights, load failure) answers ok=false with the
+    server's own reason rather than an HTTP error, so the UI can show it inline.
+    """
+    payload = _bind_saved_provider_target(payload)
+    info = get_connectable_provider_info(payload.provider_type)
+    if info is None:
+        raise HTTPException(
+            status_code = 400,
+            detail = f"Unknown provider type: {payload.provider_type}",
+        )
+    # The fleet admin routes are Brilliance's, and only a recognized radiance engine carries
+    # them; the registry has no engine id, so identification is the same /version fingerprint
+    # probe the chat path runs (cached for a minute by served_engine).
+    if payload.provider_type != "custom":
+        raise HTTPException(
+            status_code = 400,
+            detail = (
+                "Fleet load/unload commands are only available on a Brilliance (Radiance) "
+                "server."
+            ),
+        )
+    base_url_check = payload.base_url or info["base_url"]
+    try:
+        base_url_check = await asyncio.to_thread(validate_provider_base_url, base_url_check)
+    except ValueError as exc:
+        raise HTTPException(status_code = 400, detail = str(exc)) from None
+    probe = ExternalProviderClient(
+        provider_type = payload.provider_type,
+        base_url = base_url_check,
+        api_key = resolve_provider_api_key_or_400(
+            payload.provider_id, payload.encrypted_api_key, allow_saved_key = not via_api_key
+        ),
+        extra_headers = _request_extra_headers(payload, via_api_key),
+        timeout = 15.0,
+    )
+    try:
+        engine, _ = await probe.served_engine(payload.model)
+    except (httpx.HTTPError, ValueError):
+        engine = None
+    finally:
+        await probe.close()
+    if engine is None or engine.id != "radiance":
+        raise HTTPException(
+            status_code = 400,
+            detail = (
+                "Fleet load/unload commands are only available on a Brilliance (Radiance) "
+                "server."
+            ),
+        )
+
+    if payload.provider_type == "github_copilot":
+        api_key = await github_copilot_auth.resolve_access(
+            payload.provider_id,
+            payload.encrypted_api_key,
+            allow_saved_key = not via_api_key,
+        )
+    else:
+        api_key = resolve_provider_api_key_or_400(
+            payload.provider_id,
+            payload.encrypted_api_key,
+            allow_saved_key = not via_api_key,
+        )
+
+    base_url = payload.base_url or info["base_url"]
+    try:
+        base_url = await asyncio.to_thread(validate_provider_base_url, base_url)
+    except ValueError as exc:
+        raise HTTPException(status_code = 400, detail = str(exc)) from None
+
+    client = await asyncio.to_thread(
+        ExternalProviderClient,
+        provider_type = payload.provider_type,
+        base_url = base_url,
+        api_key = api_key,
+        api_type = "chat_completions",
+        extra_headers = _request_extra_headers(payload, via_api_key),
+        timeout = 15.0,
+    )
+    try:
+        result = await client.radiance_fleet_command(
+            payload.model, payload.action, wait = payload.wait
+        )
+    finally:
+        await client.close()
+    return ProviderFleetCommandResult(**result)
 
 
 @router.get("/{provider_id}/speech-models", response_model = list[ProviderSpeechModelInfo])

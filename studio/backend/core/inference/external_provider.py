@@ -110,6 +110,15 @@ _STUDIO_OWNED_BY = "unsloth-studio"
 # The marker Brilliance's /v1/models cards carry ("owned_by": "radiance"); its max_model_len is
 # the configured context, published cold and resident alike, so no further probe is needed.
 _RADIANCE_OWNED_BY = "radiance"
+# Brilliance's per-model fleet state lives on GET /admin/fleet (state: cold/loading/resident/
+# parked/...), not on the /v1/models card. Cached per server like the served window; a failed or
+# refused probe (the key may lack operator rights) simply leaves the cards stateless.
+_RADIANCE_FLEET_TTL_S = 30.0
+_radiance_fleet_states: dict[tuple[str, str], tuple[float, dict[str, str]]] = {}
+# Brilliance fleet commands the client may send: POST /admin/models/:name/load|unload|park
+# (core/fleet/fleet.cpp in the server). Fail-soft like the state probe above: a refused command
+# (no admin rights, unknown model, 409 pinned/busy) answers {"ok": False, ...} and never raises.
+_RADIANCE_FLEET_ACTIONS = frozenset({"load", "unload", "park"})
 # Hosted providers whose model listing carries each model's window; needs the saved key.
 _CATALOG_WINDOW_PROVIDERS = frozenset({"anthropic", "openrouter", "gemini"})
 # refresh within one or two turns to detect server restarts.
@@ -2340,11 +2349,14 @@ class ExternalProviderClient:
                 if response.status_code != 200:
                     error_body = await response.aread()
                     error_text = error_body.decode("utf-8", errors = "replace")
+                    # A recognized radiance engine's refusals name the missing capability; the
+                    # engine id is known here because served_engine() ran before the body was built.
                     error_text = _friendly_provider_error_text(
                         self.provider_type,
                         response.status_code,
                         error_text,
                         model = model,
+                        engine_id = self._engine.id if self._engine is not None else None,
                     )
                     logger.error(
                         "External provider returned %d: %s",
@@ -7866,6 +7878,15 @@ class ExternalProviderClient:
                     models = await self._with_ollama_capabilities(models)
             if not models and self.provider_type == "gemini":
                 models = self._parse_gemini_models(data)
+            # A Brilliance/Radiance server carries its per-model fleet state (cold/resident/parked)
+            # on /admin/fleet, not on the card; stitch it on so the picker can show load cost.
+            if any(e.get("owned_by") == _RADIANCE_OWNED_BY for e in models):
+                states = await self._radiance_fleet_states()
+                if states:
+                    models = [
+                        {**e, "state": states[e["id"]]} if isinstance(e.get("id"), str) and e["id"] in states else e
+                        for e in models
+                    ]
             return models
         except httpx.HTTPError as exc:
             logger.error("Failed to list models from %s: %s", self.provider_type, exc)
@@ -8041,6 +8062,98 @@ class ExternalProviderClient:
         )
         response.raise_for_status()
         return await self._read_ollama_loaded_window(model)
+
+    async def _radiance_fleet_states(self) -> dict[str, str]:
+        """Per-model fleet state (cold/loading/resident/parked/...) of a Brilliance server.
+
+        The state lives on GET /admin/fleet, not on the /v1/models card. Cached per server for
+        _RADIANCE_FLEET_TTL_S like the served window; every failure mode (unreachable, refused
+        key, malformed body) answers {} so the card listing still works without state."""
+        now = time.monotonic()
+        key = (self.base_url, self._credential_digest())
+        cached = _radiance_fleet_states.get(key)
+        if cached is not None and cached[0] > now:
+            return cached[1]
+        states: dict[str, str] = {}
+        try:
+            response = await _client().get(
+                f"{self.base_url.removesuffix('/v1')}/admin/fleet",
+                headers = self._auth_headers(),
+                timeout = _SERVED_WINDOW_TIMEOUT_S,
+            )
+            response.raise_for_status()
+            body = response.json()
+            entries = body.get("models") if isinstance(body, dict) else None
+            if isinstance(entries, list):
+                for entry in entries:
+                    if (
+                        isinstance(entry, dict)
+                        and isinstance(entry.get("id"), str)
+                        and isinstance(entry.get("state"), str)
+                    ):
+                        states[entry["id"]] = entry["state"]
+        except httpx.HTTPError as exc:
+            logger.info("No Brilliance fleet state from %s: %s", self.base_url, exc)
+        except (ValueError, KeyError) as exc:
+            logger.info("Unreadable Brilliance fleet state from %s: %r", self.base_url, exc)
+        for stale in [k for k, (expiry, _) in _radiance_fleet_states.items() if expiry <= now]:
+            del _radiance_fleet_states[stale]
+        _radiance_fleet_states[key] = (now + _RADIANCE_FLEET_TTL_S, states)
+        return states
+
+    def _drop_radiance_fleet_states(self) -> None:
+        """Forget this server's cached fleet state, so the next listing refetches it."""
+        _radiance_fleet_states.pop((self.base_url, self._credential_digest()), None)
+
+    async def radiance_fleet_command(
+        self, model: str, action: str, *, wait: bool = False
+    ) -> dict[str, Any]:
+        """Run one Brilliance fleet command (load/unload/park) on a named model.
+
+        POST /admin/models/:name/:action on the server root (the admin routes sit beside /v1).
+        `wait=False` (the default) sends load's ?wait=0 and answers as soon as the fleet accepts
+        the command (202); the state probe above then picks the new state up within its TTL.
+        `wait=True` blocks until the model is resident, up to the timeout below — only for
+        callers that can afford to wait out a cold load. Every failure mode answers
+        {"ok": False, "error": ...} and never raises; a successful command drops the cached
+        fleet state so the next listing shows the new state at once."""
+        if action not in _RADIANCE_FLEET_ACTIONS:
+            return {"ok": False, "error": f"unsupported Brilliance action {action!r}"}
+        query = "?wait=0" if action == "load" and not wait else ""
+        url = (
+            f"{self.base_url.removesuffix('/v1')}/admin/models/"
+            f"{quote(model, safe='')}/{action}{query}"
+        )
+        # A blocking wait outlasts any ordinary request; a cold load of a large model can take
+        # minutes, and the server's own load-timeout is the outer bound on it.
+        timeout = 600.0 if wait else _SERVED_WINDOW_TIMEOUT_S
+        try:
+            response = await _client().post(url, headers = self._auth_headers(), timeout = timeout)
+            if response.status_code == 202:
+                self._drop_radiance_fleet_states()
+                return {
+                    "ok": True,
+                    "state": "loading" if action == "load" else "unloading",
+                }
+            response.raise_for_status()
+            body = response.json()
+            self._drop_radiance_fleet_states()
+            return {"ok": True, "state": body.get("state") if isinstance(body, dict) else None}
+        except httpx.HTTPStatusError as exc:
+            # 409 carries the fleet's reason (pinned, cancelling, busy); 503 a load's failure
+            # kind (insufficient_memory, load_timeout, ...). Both are the server's own words.
+            try:
+                detail = exc.response.json().get("error", "")
+            except ValueError:
+                detail = exc.response.text[:200]
+            return {
+                "ok": False,
+                "status": exc.response.status_code,
+                "error": detail or f"HTTP {exc.response.status_code}",
+            }
+        except (httpx.HTTPError, ValueError) as exc:
+            logger.info("Brilliance fleet command %s %s failed: %s", action, model, exc)
+            return {"ok": False, "error": str(exc)}
 
     async def _read_served_window(self, model: str) -> Optional[int]:
         if self.provider_type == "ollama":
@@ -8661,6 +8774,7 @@ def _friendly_provider_error_text(
     raw_message: str,
     *,
     model: str | None = None,
+    engine_id: str | None = None,
 ) -> str:
     """Rewrite common provider errors into actionable Unsloth copy."""
     if status_code == 404 and model:
@@ -8679,7 +8793,40 @@ def _friendly_provider_error_text(
                     "Check that the server is running and the model is loaded, "
                     "then retry."
                 )
+    if engine_id == "radiance":
+        return _friendly_radiance_error_text(status_code, raw_message)
     return raw_message
+
+
+# Brilliance refuses a route its model cannot serve with HTTP 501 (not_implemented_error) and a
+# bad request field with HTTP 400, each naming the field and the fix in its message. The 501s are
+# model-capability refusals (a text model on an audio route, a vision-less model on media input,
+# a template-less model on chat): the message already says what is missing, so it is kept and
+# prefixed with where the fix lives. A 400 that names a request field is passed through as-is;
+# Brilliance's field errors are already actionable.
+_RADIANCE_CAPABILITY_REFUSALS = (
+    "audio",
+    "speech",
+    "vision",
+    "video",
+    "image input",
+    "chat template",
+    "reranker",
+    "GBNF",
+)
+
+
+def _friendly_radiance_error_text(status_code: int, raw_message: str) -> str:
+    """Prefix a Brilliance/Radiance refusal with the fix; leave anything else untouched."""
+    if status_code != 501:
+        return raw_message
+    lowered = raw_message.lower()
+    if not any(marker in lowered for marker in _RADIANCE_CAPABILITY_REFUSALS):
+        return raw_message
+    return (
+        f"{raw_message} This is a Brilliance model-capability refusal: the served container "
+        "lacks the feature. Serve a model that has it, or drop the request field."
+    )
 
 
 def _readable_provider_error(status_code: int, message: str, provider_type: str) -> str:
