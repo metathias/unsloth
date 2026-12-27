@@ -1905,6 +1905,36 @@ async def list_provider_models(
         await client.close()
 
 
+async def _probe_radiance_multi_model(probe: "ExternalProviderClient"):
+    """Identify a multi-model Brilliance/Radiance server whose /version (no model param)
+    answers with a 400 instead of the radiance fingerprint body.
+
+    served_engine's probe misses these because it only records 200 bodies. The 400 message
+    "this server serves several models (...)" is unique to Brilliance/Radiance, so it is
+    accepted as proof of the server kind and the radiance engine is returned."""
+    from core.inference.engine_specs import SERVER_ENGINES
+    from core.inference.external_provider import _client
+
+    root = probe.base_url.removesuffix("/v1")
+    try:
+        response = await _client().get(
+            root + "/version",
+            headers = probe._auth_headers(),
+            timeout = 15.0,
+        )
+    except (httpx.HTTPError, ValueError):
+        return None
+    if response.status_code == 400:
+        try:
+            body = response.json()
+        except ValueError:
+            return None
+        message = (body.get("error") or {}).get("message", "")
+        if "this server serves several models" in message:
+            return SERVER_ENGINES.get("radiance")
+    return None
+
+
 @router.post("/models/fleet-command", response_model = ProviderFleetCommandResult)
 async def run_provider_fleet_command(
     payload: ProviderFleetCommandRequest,
@@ -1955,8 +1985,13 @@ async def run_provider_fleet_command(
         engine, _ = await probe.served_engine(payload.model)
     except (httpx.HTTPError, ValueError):
         engine = None
-    finally:
-        await probe.close()
+    if engine is None or engine.id != "radiance":
+        # Multi-model Brilliance servers answer GET /version (no model param) with a 400
+        # "this server serves several models ...; name one with `model`" instead of the
+        # radiance fingerprint body, so served_engine's probe misses them. That error is
+        # unique to Brilliance/Radiance, so accept it as proof of the server kind.
+        engine = await _probe_radiance_multi_model(probe)
+    await probe.close()
     if engine is None or engine.id != "radiance":
         raise HTTPException(
             status_code = 400,
