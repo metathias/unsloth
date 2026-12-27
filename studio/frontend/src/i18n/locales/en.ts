@@ -8602,6 +8602,15 @@ export const en = {
       unloadDone: "{model} is unloading on the server",
       parkDone: "{model} is parked on the server",
       failed: "Couldn't run the command on {model}: {reason}",
+      stateHint: "Server-side fleet state: {state}",
+      state: {
+        resident: "Resident",
+        parked: "Parked",
+        cold: "Cold",
+        loading: "Loading",
+        unloading: "Unloading",
+        failed: "Failed",
+      },
     },
     dialogs: {
       updateTitle: "Update cached model?",

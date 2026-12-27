@@ -552,6 +552,33 @@ class ProviderFleetCommandResult(BaseModel):
     error: Optional[str] = Field(None, description = "Why the command was refused, when it was")
 
 
+class ProviderFleetStateRequest(ExtraHeadersMixin):
+    """Request the per-model fleet states (cold/loading/resident/parked/...) of a server.
+
+    Only a Brilliance/Radiance server answers this; every other provider refuses with 400."""
+
+    provider_id: Optional[str] = Field(
+        None, description = "Saved provider config whose stored key may be used"
+    )
+    provider_type: str = Field(..., description = "Provider type from the registry")
+    encrypted_api_key: Optional[str] = Field(
+        None,
+        description = "RSA-encrypted, base64-encoded API key (optional for local providers)",
+    )
+    base_url: Optional[str] = Field(
+        None, description = "Custom base URL (overrides registry default)"
+    )
+
+
+class ProviderFleetStateResult(BaseModel):
+    """Per-model fleet states keyed by model id; empty when the server reports none."""
+
+    states: dict[str, str] = Field(
+        default_factory = dict,
+        description = "Model id -> fleet state (cold, loading, resident, parked, ...)",
+    )
+
+
 class ProviderTestRequest(ExtraHeadersMixin):
     """Request to test connectivity to an external provider."""
 

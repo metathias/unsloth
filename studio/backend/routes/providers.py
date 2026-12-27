@@ -76,6 +76,8 @@ from models.providers import (
     ProviderCredentialMigration,
     ProviderFleetCommandRequest,
     ProviderFleetCommandResult,
+    ProviderFleetStateRequest,
+    ProviderFleetStateResult,
     ProviderModelsRequest,
     ProviderModelCapabilityInfo,
     ProviderModelInfo,
@@ -2036,6 +2038,47 @@ async def run_provider_fleet_command(
     finally:
         await client.close()
     return ProviderFleetCommandResult(**result)
+
+
+@router.post("/models/fleet-state", response_model = ProviderFleetStateResult)
+async def get_provider_fleet_state(
+    payload: ProviderFleetStateRequest,
+    _current_subject: str = Depends(get_current_subject),
+    via_api_key: bool = Depends(authenticated_via_api_key),
+):
+    """Per-model fleet states (cold/loading/resident/parked/...) for the picker badge.
+
+    Fail-soft: a non-Brilliance server, an unreachable host, or a refused key answers an
+    empty states map rather than an error, so the picker simply shows no badges."""
+    payload = _bind_saved_provider_target(payload)
+    info = get_connectable_provider_info(payload.provider_type)
+    if info is None or payload.provider_type != "custom":
+        return ProviderFleetStateResult(states = {})
+    base_url = payload.base_url or info["base_url"]
+    try:
+        base_url = await asyncio.to_thread(validate_provider_base_url, base_url)
+    except ValueError:
+        return ProviderFleetStateResult(states = {})
+    try:
+        api_key = resolve_provider_api_key_or_400(
+            payload.provider_id, payload.encrypted_api_key, allow_saved_key = not via_api_key
+        )
+    except HTTPException:
+        return ProviderFleetStateResult(states = {})
+    client = await asyncio.to_thread(
+        ExternalProviderClient,
+        provider_type = payload.provider_type,
+        base_url = base_url,
+        api_key = api_key,
+        api_type = "chat_completions",
+        extra_headers = _request_extra_headers(payload, via_api_key),
+        timeout = 15.0,
+    )
+    try:
+        states = await client.radiance_fleet_states()
+    finally:
+        await client.close()
+    return ProviderFleetStateResult(states = states)
 
 
 @router.get("/{provider_id}/speech-models", response_model = list[ProviderSpeechModelInfo])

@@ -8105,6 +8105,13 @@ class ExternalProviderClient:
         """Forget this server's cached fleet state, so the next listing refetches it."""
         _radiance_fleet_states.pop((self.base_url, self._credential_digest()), None)
 
+    async def radiance_fleet_states(self) -> dict[str, str]:
+        """Per-model fleet states (cold/loading/resident/parked/...) for the picker badge.
+
+        Public wrapper over _radiance_fleet_states: the same cached /admin/fleet fetch the
+        model listing uses, returning {} on every failure mode so the UI degrades silently."""
+        return await self._radiance_fleet_states()
+
     async def radiance_fleet_command(
         self, model: str, action: str, *, wait: bool = False
     ) -> dict[str, Any]:

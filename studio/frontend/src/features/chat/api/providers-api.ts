@@ -532,6 +532,37 @@ export async function runProviderFleetCommand(payload: {
   });
 }
 
+/**
+ * Per-model fleet states (cold/loading/resident/parked/...) for the picker badge.
+ * Fail-soft on the backend: a non-Brilliance server or an unreachable host answers an
+ * empty map, so callers show no badge rather than an error.
+ */
+export async function fetchProviderFleetStates(payload: {
+  providerType: string;
+  providerId?: string | null;
+  apiKey: string;
+  baseUrl?: string | null;
+  extraHeaders?: Record<string, string>;
+}): Promise<Record<string, string>> {
+  return withApiKeyEncryptionRetry(payload.apiKey, async (encryptedApiKey) => {
+    const response = await authFetch("/api/providers/models/fleet-state", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        provider_type: payload.providerType,
+        provider_id: payload.providerId ?? null,
+        encrypted_api_key: encryptedApiKey,
+        base_url: payload.baseUrl ?? null,
+        ...(payload.extraHeaders === undefined
+          ? {}
+          : { extra_headers: payload.extraHeaders }),
+      }),
+    });
+    const result = await parseJsonOrThrow<{ states?: Record<string, string> }>(response);
+    return result.states ?? {};
+  });
+}
+
 export async function fetchModelCatalog(): Promise<ModelCatalogResponse> {
   const response = await authFetch("/api/providers/model-catalog");
   return parseJsonOrThrow<ModelCatalogResponse>(response);

@@ -38,7 +38,7 @@ import {
   useChatActive,
 } from "@/features/chat";
 import { ApiProviderLogo } from "@/features/chat/api-provider-logo";
-import { runProviderFleetCommand } from "@/features/chat/api/providers-api";
+import { fetchProviderFleetStates, runProviderFleetCommand } from "@/features/chat/api/providers-api";
 import {
   isExternalModelId,
   newConnectionRequest,
@@ -1256,7 +1256,28 @@ const STATUS_TONE = {
   amber:
     "bg-amber-500/12 text-amber-800 dark:bg-amber-400/15 dark:text-amber-300",
   accent: "bg-primary/10 text-primary dark:bg-primary/15",
+  muted: "bg-muted text-muted-foreground",
 } as const;
+
+// Fleet state -> badge tone: resident is live, parked is paged out, cold is unloaded,
+// transitions (loading/unloading) are amber.
+const FLEET_STATE_TONE: Record<string, keyof typeof STATUS_TONE> = {
+  resident: "loaded",
+  parked: "accent",
+  cold: "muted",
+  loading: "amber",
+  unloading: "amber",
+};
+
+// Fleet state -> localized label key (server sends a runtime string, so map to literals).
+const FLEET_STATE_LABEL_KEY: Record<string, "composerModelPicker.fleet.state.resident" | "composerModelPicker.fleet.state.parked" | "composerModelPicker.fleet.state.cold" | "composerModelPicker.fleet.state.loading" | "composerModelPicker.fleet.state.unloading" | "composerModelPicker.fleet.state.failed"> = {
+  resident: "composerModelPicker.fleet.state.resident",
+  parked: "composerModelPicker.fleet.state.parked",
+  cold: "composerModelPicker.fleet.state.cold",
+  loading: "composerModelPicker.fleet.state.loading",
+  unloading: "composerModelPicker.fleet.state.unloading",
+  failed: "composerModelPicker.fleet.state.failed",
+};
 
 function StatusTag({
   tone,
@@ -4788,6 +4809,44 @@ export function ComposerModelPicker({
   // carries the provider; the saved connection's key stays server-side (apiKey: ""), the same
   // way the dialog lists a saved provider's models. One command per row at a time.
   const [fleetBusy, setFleetBusy] = useState<Record<string, boolean>>({});
+  // Per-model fleet state (cold/loading/resident/parked/...) keyed by `${providerId}:${modelId}`,
+  // for the badge next to external rows. Fail-soft: an unreachable or non-Brilliance server
+  // leaves the map empty and no badge shows.
+  const [fleetStates, setFleetStates] = useState<Record<string, string>>({});
+  const refreshFleetStates = useCallback(async () => {
+    const customProviders = providers.filter(
+      (p) => toExternalBackendProviderType(p.providerType) === "custom",
+    );
+    if (customProviders.length === 0) return;
+    const next: Record<string, string> = {};
+    await Promise.all(
+      customProviders.map(async (provider) => {
+        try {
+          const states = await fetchProviderFleetStates({
+            providerType: toExternalBackendProviderType(provider.providerType) ?? provider.providerType,
+            providerId: provider.id,
+            apiKey: "",
+            baseUrl: provider.baseUrl,
+          });
+          for (const [modelId, state] of Object.entries(states)) {
+            next[`${provider.id}:${modelId}`] = state;
+          }
+        } catch {
+          // Silent: a refused or unreachable server just shows no badge.
+        }
+      }),
+    );
+    setFleetStates(next);
+  }, [providers]);
+  useEffect(() => {
+    void refreshFleetStates();
+  }, [refreshFleetStates]);
+  const fleetStateFor = (row: Row): string | undefined => {
+    if (row.kind !== "external") return undefined;
+    const selection = parseExternalModelId(row.id);
+    if (!selection) return undefined;
+    return fleetStates[`${selection.providerId}:${selection.modelId}`];
+  };
   // Only a custom connection can be a Brilliance server (the backend recognizes it by its
   // /version fingerprint and refuses every other provider type); the fingerprint check itself
   // runs server-side, so a non-Radiance custom server answers 400 and the toast says so.
@@ -4827,6 +4886,8 @@ export function ComposerModelPicker({
               ? ("composerModelPicker.fleet.unloadDone" as const)
               : ("composerModelPicker.fleet.parkDone" as const);
         toast.success(t(doneKey, { model: row.label }));
+        // Refresh the badges: the server may have auto-parked the other model too.
+        void refreshFleetStates();
       } else {
         toast.error(
           t("composerModelPicker.fleet.failed", {
@@ -5151,6 +5212,17 @@ export function ComposerModelPicker({
               <span className={cn("truncate", dimmed && DIM_CLASS)}>
                 {row.label}
               </span>
+              {fleetStateFor(row) ? (
+                <StatusTag
+                  tone={FLEET_STATE_TONE[fleetStateFor(row) ?? ""] ?? "muted"}
+                  label={
+                    FLEET_STATE_LABEL_KEY[fleetStateFor(row) ?? ""]
+                      ? t(FLEET_STATE_LABEL_KEY[fleetStateFor(row) ?? ""])
+                      : (fleetStateFor(row) ?? "")
+                  }
+                  hint={t("composerModelPicker.fleet.stateHint", { state: fleetStateFor(row) ?? "" })}
+                />
+              ) : null}
               {manyQuants ? (
                 <HugeiconsIcon
                   icon={ChevronRightStandardIcon}
