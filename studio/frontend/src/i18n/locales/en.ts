@@ -8594,6 +8594,15 @@ export const en = {
       copied: "Copied {id}",
       copyFailed: "Could not copy the model ID",
     },
+    fleet: {
+      load: "Load model",
+      unload: "Unload model",
+      park: "Park model",
+      loadDone: "{model} is loading on the server",
+      unloadDone: "{model} is unloading on the server",
+      parkDone: "{model} is parked on the server",
+      failed: "Couldn't run the command on {model}: {reason}",
+    },
     dialogs: {
       updateTitle: "Update cached model?",
       updateBody: "This will update {model}.",

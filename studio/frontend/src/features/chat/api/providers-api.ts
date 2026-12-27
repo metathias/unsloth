@@ -85,6 +85,16 @@ export interface ProviderModelInfo {
   root?: string | null;
 }
 
+export interface ProviderFleetCommandResult {
+  ok: boolean;
+  /** Fleet state after the command (loading, unloading, resident, ...), when the server said. */
+  state?: string | null;
+  /** HTTP status the server answered with, when the command was refused. */
+  status?: number | null;
+  /** Why the command was refused, in the server's own words. */
+  error?: string | null;
+}
+
 export interface ProviderModelReasoningInfo {
   supported_efforts?: string[] | null;
   mandatory?: boolean | null;
@@ -481,6 +491,44 @@ export async function listProviderModels(payload: {
       }),
     });
     return parseJsonOrThrow<ProviderModelInfo[]>(response);
+  });
+}
+
+/**
+ * Run one fleet command (load/unload/park) on a Brilliance/Radiance server's model.
+ * Only a recognized Radiance connection answers; every other provider is refused with 400.
+ * A refusal from the server itself (pinned, busy, no admin rights, load failure) arrives as
+ * ok=false with the server's reason rather than a thrown error, so callers show it inline.
+ */
+export async function runProviderFleetCommand(payload: {
+  providerType: string;
+  providerId?: string | null;
+  apiKey: string;
+  baseUrl?: string | null;
+  model: string;
+  action: "load" | "unload" | "park";
+  /** load only: wait for the model to be resident instead of answering as soon as it loads. */
+  wait?: boolean;
+  extraHeaders?: Record<string, string>;
+}): Promise<ProviderFleetCommandResult> {
+  return withApiKeyEncryptionRetry(payload.apiKey, async (encryptedApiKey) => {
+    const response = await authFetch("/api/providers/models/fleet-command", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        provider_type: payload.providerType,
+        provider_id: payload.providerId ?? null,
+        encrypted_api_key: encryptedApiKey,
+        base_url: payload.baseUrl ?? null,
+        model: payload.model,
+        action: payload.action,
+        wait: payload.wait ?? false,
+        ...(payload.extraHeaders === undefined
+          ? {}
+          : { extra_headers: payload.extraHeaders }),
+      }),
+    });
+    return parseJsonOrThrow<ProviderFleetCommandResult>(response);
   });
 }
 

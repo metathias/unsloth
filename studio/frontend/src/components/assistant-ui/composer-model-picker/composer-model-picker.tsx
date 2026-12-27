@@ -38,10 +38,12 @@ import {
   useChatActive,
 } from "@/features/chat";
 import { ApiProviderLogo } from "@/features/chat/api-provider-logo";
+import { runProviderFleetCommand } from "@/features/chat/api/providers-api";
 import {
   isExternalModelId,
   newConnectionRequest,
   parseExternalModelId,
+  toExternalBackendProviderType,
 } from "@/features/chat/external-providers";
 import { DROP_CUE_CLASS } from "@/features/chat/hooks/use-sidebar-drag";
 import {} from "@/features/chat/model-catalog";
@@ -4782,6 +4784,73 @@ export function ComposerModelPicker({
     }
   };
 
+  // Brilliance fleet commands (load/unload/park) on a connected model's server. The row's id
+  // carries the provider; the saved connection's key stays server-side (apiKey: ""), the same
+  // way the dialog lists a saved provider's models. One command per row at a time.
+  const [fleetBusy, setFleetBusy] = useState<Record<string, boolean>>({});
+  // Only a custom connection can be a Brilliance server (the backend recognizes it by its
+  // /version fingerprint and refuses every other provider type); the fingerprint check itself
+  // runs server-side, so a non-Radiance custom server answers 400 and the toast says so.
+  const fleetActionsFor = (row: Row): readonly ("load" | "unload" | "park")[] => {
+    if (row.kind !== "external") return [];
+    const selection = parseExternalModelId(row.id);
+    if (!selection) return [];
+    const provider = providers.find((p) => p.id === selection.providerId);
+    if (!provider) return [];
+    const backendType = toExternalBackendProviderType(provider.providerType);
+    return backendType === "custom" ? (["load", "unload", "park"] as const) : [];
+  };
+  const runFleetCommand = async (
+    row: Row,
+    action: "load" | "unload" | "park",
+  ) => {
+    const selection = parseExternalModelId(row.id);
+    if (!selection) return;
+    const provider = providers.find((p) => p.id === selection.providerId);
+    if (!provider) return;
+    setFleetBusy((prev) => ({ ...prev, [row.id]: true }));
+    try {
+      const result = await runProviderFleetCommand({
+        providerType: toExternalBackendProviderType(provider.providerType) ?? provider.providerType,
+        providerId: provider.id,
+        apiKey: "",
+        baseUrl: provider.baseUrl,
+        model: selection.modelId,
+        action,
+      });
+      if (result.ok) {
+        // A literal key per action: TranslationKey is a union of en's leaves, not a template.
+        const doneKey =
+          action === "load"
+            ? ("composerModelPicker.fleet.loadDone" as const)
+            : action === "unload"
+              ? ("composerModelPicker.fleet.unloadDone" as const)
+              : ("composerModelPicker.fleet.parkDone" as const);
+        toast.success(t(doneKey, { model: row.label }));
+      } else {
+        toast.error(
+          t("composerModelPicker.fleet.failed", {
+            model: row.label,
+            reason: result.error ?? "",
+          }),
+        );
+      }
+    } catch (error) {
+      toast.error(
+        t("composerModelPicker.fleet.failed", {
+          model: row.label,
+          reason: error instanceof Error ? error.message : "",
+        }),
+      );
+    } finally {
+      setFleetBusy((prev) => {
+        const next = { ...prev };
+        delete next[row.id];
+        return next;
+      });
+    }
+  };
+
   // Folder models carry their store and path only in the inventory listing.
   const localInfo = useMemo(
     () => new Map(inventory.localModels.map((m) => [m.id, m])),
@@ -5337,6 +5406,49 @@ export function ComposerModelPicker({
                         : undefined
                     }
                     items={[
+                      ...(fleetActionsFor(row).length > 0
+                        ? [
+                            {
+                              key: "fleet-load",
+                              label: t("composerModelPicker.fleet.load"),
+                              icon: (
+                                <HugeiconsIcon
+                                  icon={Download01Icon}
+                                  strokeWidth={1.75}
+                                  className="size-icon"
+                                />
+                              ),
+                              disabled: fleetBusy[row.id],
+                              onSelect: () => void runFleetCommand(row, "load"),
+                            },
+                            {
+                              key: "fleet-unload",
+                              label: t("composerModelPicker.fleet.unload"),
+                              icon: (
+                                <HugeiconsIcon
+                                  icon={RemoveCircleIcon}
+                                  strokeWidth={1.75}
+                                  className="size-icon"
+                                />
+                              ),
+                              disabled: fleetBusy[row.id],
+                              onSelect: () => void runFleetCommand(row, "unload"),
+                            },
+                            {
+                              key: "fleet-park",
+                              label: t("composerModelPicker.fleet.park"),
+                              icon: (
+                                <HugeiconsIcon
+                                  icon={FlashIcon}
+                                  strokeWidth={1.75}
+                                  className="size-icon"
+                                />
+                              ),
+                              disabled: fleetBusy[row.id],
+                              onSelect: () => void runFleetCommand(row, "park"),
+                            },
+                          ]
+                        : []),
                       {
                         key: "model-settings",
                         label: t("composerModelPicker.row.modelSettings"),
