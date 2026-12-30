@@ -915,6 +915,11 @@ export function SharedComposer({
   );
   const setReasoningEnabled = useChatRuntimeStore((s) => s.setReasoningEnabled);
   const supportsTools = useChatRuntimeStore((s) => s.supportsTools);
+  // Path B: the Search/Tools pills mirror the REQUESTED toggle even when the loaded
+  // model cannot run the tool. The raw store value is the user's (or Canopy's) pick;
+  // the clamp only decides whether the tool actually runs. A pill that is clamped off
+  // but requested on renders data-clamped="true" (dimmed accent) so the state stays
+  // visible and tappable; a pill that is requested off stays muted.
   const [skillsSwitchOn] = useSkillsSwitch();
 
   const supportsBuiltinWebSearch = useChatRuntimeStore(
@@ -923,6 +928,11 @@ export function SharedComposer({
   const toolsEnabled = useChatRuntimeStore((s) => s.toolsEnabled);
   const setToolsEnabled = useChatRuntimeStore((s) => s.setToolsEnabled);
   const codeToolsEnabled = useChatRuntimeStore(codeToolsOn);
+  // Path B: read the RAW store fields for the pill's visible state. The clamp
+  // (searchDisabled/codeDisabled) only gates whether the tool RUNS; the pill must
+  // still show the requested on/off so a Canopy flip is visible on any model.
+  const rawToolsEnabled = useChatRuntimeStore((s) => s.toolsEnabled);
+  const rawCodeToolsEnabled = useChatRuntimeStore((s) => s.codeToolsEnabled);
   const setCodeToolsEnabled = useChatRuntimeStore((s) => s.setCodeToolsEnabled);
   const createImageEnabled = useCreateImageStore((s) => s.enabled);
   const mcpEnabledForChat = useChatRuntimeStore((s) => s.mcpEnabledForChat);
@@ -3122,7 +3132,7 @@ export function SharedComposer({
             <PermissionModeComposerPill side="top" />
             <button
               type="button"
-              disabled={searchDisabled}
+              disabled={false}
               onClick={() => {
                 const next = !toolsEnabled;
                 setToolsEnabled(next);
@@ -3136,7 +3146,8 @@ export function SharedComposer({
               }}
               className="composer-pill-btn"
               data-pill-label="Search"
-              data-active={toolsEnabled && !searchDisabled ? "true" : "false"}
+              data-active={rawToolsEnabled ? "true" : "false"}
+              data-clamped={rawToolsEnabled && searchDisabled ? "true" : "false"}
               aria-label={
                 toolsEnabled ? t("chatComposer.disableWebSearch") : t("chatComposer.enableWebSearch")
               }
@@ -3148,11 +3159,12 @@ export function SharedComposer({
             </button>
             <button
               type="button"
-              disabled={codeDisabled}
-              onClick={() => setCodeToolsEnabled(!codeToolsEnabled)}
+              disabled={false}
+              onClick={() => setCodeToolsEnabled(!rawCodeToolsEnabled)}
               className="composer-pill-btn"
               data-pill-label="Tools"
-              data-active={codeToolsEnabled && !codeDisabled ? "true" : "false"}
+              data-active={rawCodeToolsEnabled ? "true" : "false"}
+              data-clamped={rawCodeToolsEnabled && codeDisabled ? "true" : "false"}
               aria-label={
                 codeToolsEnabled
                   ? t("chatComposer.disableTools")

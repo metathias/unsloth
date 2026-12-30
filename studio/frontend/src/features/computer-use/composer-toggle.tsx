@@ -50,6 +50,8 @@ export function ComputerUseMenuItem() {
           return;
         }
         useComputerUseStore.getState().setEnabled(toggle(enabled));
+        // Mirror into the runtime store so the thread snapshot records it.
+        useChatRuntimeStore.getState().setComputerUseEnabled(toggle(enabled));
       }}
     >
       <HugeiconsIcon icon={Cursor02Icon} strokeWidth={2} />
@@ -70,7 +72,10 @@ export function ComputerUsePill({ glyph }: { glyph: (icon: ReactNode) => ReactNo
   return (
     <button
       type="button"
-      onClick={() => useComputerUseStore.getState().setEnabled(false)}
+      onClick={() => {
+        useComputerUseStore.getState().setEnabled(false);
+        useChatRuntimeStore.getState().setComputerUseEnabled(false);
+      }}
       className="composer-pill-btn"
       data-pill-label={t("computerUse.pill")}
       data-active={problem ? "false" : "true"}

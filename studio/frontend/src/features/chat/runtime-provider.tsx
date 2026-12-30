@@ -3838,6 +3838,16 @@ function ThreadScopedSettingsSync({
   );
 
   useEffect(() => {
+    // Canopy debugging: stage-by-stage beacon in localStorage (same-origin,
+    // so CSP connect-src does not block it). Read from the WebView leveldb.
+    const beacon = (event: string, extra?: Record<string, unknown>) => {
+      try {
+        const prev = JSON.parse(localStorage.getItem("unsloth_canopy_sync_debug") || "[]");
+        prev.push({ t: Date.now(), event, thread: activeThreadId, ...extra });
+        localStorage.setItem("unsloth_canopy_sync_debug", JSON.stringify(prev.slice(-40)));
+      } catch { /* ignore */ }
+    };
+    beacon("effect-run", { enabled, pendingNewThreadId, settingsHydrated });
     const { applyThreadScopedSettings } = useChatRuntimeStore.getState();
     // Unsent chats have no row; only the pending-new-thread id identifies them.
     if (activeThreadId !== null && activeThreadId === pendingNewThreadId) {
@@ -3870,6 +3880,9 @@ function ThreadScopedSettingsSync({
     let pairingVersion = 0;
     let retryTimer: ReturnType<typeof setTimeout> | null = null;
     let retriesLeft = THREAD_READ_RETRIES;
+    // JSON of the settings last applied by this effect, so a remote revision
+    // that only moved messages (chunk saves) does not re-apply identical settings.
+    let lastAppliedSettingsJson: string | null = null;
     // Abort reads per attempt so losers do not stay open server-side.
     const reads = new Set<AbortController>();
     const abortReads = () => {
@@ -3928,13 +3941,13 @@ function ThreadScopedSettingsSync({
             return;
           }
           paired = true;
+          beacon("paired", { permissionMode: thread.settings?.permissionMode, fullAccess: thread.settings?.fullAccess });
           // Omitted fields come back as null, which is not a value to apply.
-          applyThreadScopedSettings(
-            activeThreadId,
-            thread.settings
-              ? sanitizeThreadScopedSettings(thread.settings)
-              : null,
-          );
+          const applied = thread.settings
+            ? sanitizeThreadScopedSettings(thread.settings)
+            : null;
+          lastAppliedSettingsJson = JSON.stringify(applied);
+          applyThreadScopedSettings(activeThreadId, applied);
         })
         .catch(() => {
           if (!paired && version === pairingVersion) retryThreadRead();
@@ -4002,11 +4015,80 @@ function ThreadScopedSettingsSync({
       })().catch(() => undefined);
     };
 
+    // Canopy (and any other device) writes settings through the backend API,
+    // so no window ever fires a storage event. Poll the thread's revision
+    // instead: a settings PATCH bumps the chat_threads revision trigger, and
+    // the watcher re-reads only when the revision moves beyond this tab's own
+    // writes (noteOwnWrite suppresses those). Apply only when the sanitized
+    // settings differ from what is already applied, so message chunk saves
+    // do not churn the pills.
+    const refreshSettingsFromRemote = async (): Promise<boolean> => {
+      if (cancelled || !paired) return false;
+      // Diagnostic: record every remote apply so the desktop's sync state
+      // is observable without DevTools (Canopy debugging).
+      beacon("refresh-start");
+      const version = getThreadSettingsEditVersion();
+      const written = await awaitThreadScopedSettingsWrite(activeThreadId);
+      if (!written || cancelled) return false;
+      // A local edit landed while waiting: let it win; the next poll retries.
+      if (version !== getThreadSettingsEditVersion()) return false;
+      let result;
+      try {
+        result = await getStoredChatThreadReadResult(activeThreadId, {
+          timeoutMs: THREAD_READ_TIMEOUT_MS,
+        });
+      } catch {
+        return false;
+      }
+      if (cancelled || version !== getThreadSettingsEditVersion()) return false;
+      const { thread, cacheable } = result;
+      if (!thread || !cacheable) return false;
+      const applied = thread.settings
+        ? sanitizeThreadScopedSettings(thread.settings)
+        : null;
+      const nextJson = JSON.stringify(applied);
+      // Always apply: a local Full-access grant or permission edit moves
+      // the runtime state without moving lastAppliedSettingsJson, so a
+      // remote write back to the originally-applied settings would
+      // otherwise be skipped and the grant never dropped (the chip would
+      // stay on "Full access"). applyThreadScopedSettings is a cheap
+      // no-op when nothing actually changed.
+      lastAppliedSettingsJson = nextJson;
+      applyThreadScopedSettings(activeThreadId, applied, { fromRemote: true });
+      beacon("applied", { permissionMode: applied?.permissionMode, fullAccess: applied?.fullAccess });
+      // Re-read after the apply: a remote write bumps the revision twice
+      // (once for the row, once for a desktop chunk save), so this call
+      // may see the pre-write snapshot. If the runtime still disagrees
+      // with the fresh row, apply again so a Canopy flip is not lost.
+      forgetThreadReads([activeThreadId]);
+      const fresh = await getStoredChatThreadReadResult(activeThreadId, {
+        timeoutMs: THREAD_READ_TIMEOUT_MS,
+      }).catch(() => undefined);
+      if (
+        fresh?.thread &&
+        fresh.cacheable &&
+        JSON.stringify(sanitizeThreadScopedSettings(fresh.thread.settings)) !== nextJson
+      ) {
+        applyThreadScopedSettings(
+          activeThreadId,
+          sanitizeThreadScopedSettings(fresh.thread.settings),
+          { fromRemote: true },
+        );
+      }
+      return true;
+    };
+    beacon("watcher-registered", { paired });
+    const unwatchRemote = watchRemoteHistory({
+      threadId: () => activeThreadId,
+      onThreadChanged: () => refreshSettingsFromRemote(),
+    });
+
     sync();
     window.addEventListener(CHAT_HISTORY_UPDATED_EVENT, sync);
     window.addEventListener("storage", syncRemote);
     return () => {
       cancelled = true;
+      unwatchRemote();
       if (retryTimer !== null) clearTimeout(retryTimer);
       abortReads();
       remoteRead?.abort();

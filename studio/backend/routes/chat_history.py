@@ -165,6 +165,11 @@ class ChatThreadSettings(BaseModel):
     deepResearchEnabled: Optional[bool] = None
     artifactsEnabled: Optional[bool] = None
     mcpEnabledForChat: Optional[bool] = None
+    # Computer Use (the cursor tool) and the Skills switch ride the thread
+    # snapshot too, so a Canopy tap on either chip stays in sync with the
+    # desktop's pill, the same way MCP does.
+    computerUse: Optional[bool] = None
+    skillsOn: Optional[bool] = None
     # Never "full": Full access granted to this chat is the separate flag below.
     permissionMode: Optional[Literal["ask", "auto", "off"]] = None
     fullAccess: Optional[bool] = None

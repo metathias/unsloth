@@ -70,12 +70,15 @@ function remoteSync(
     "getStoredChatThreadReadResult",
     "applyThreadScopedSettings",
     "sanitizeThreadScopedSettings",
+    "watchRemoteHistory",
     "return " +
       stripTypeScriptTypes(`(function() {
       const paired = true;
       const cancelled = false;
       const THREAD_READ_TIMEOUT_MS = 8000;
       const forgetThreadReads = () => {};
+      // The sliced source calls the sync beacons; the harness has no localStorage.
+      const beacon = () => {};
       ${source.slice(0, boundary)}
       return () => syncRemote({ key: THREAD_SETTINGS_REVISION_KEY });
     })()`),
@@ -87,6 +90,13 @@ function remoteSync(
     read,
     tab.state().applyThreadScopedSettings,
     sanitizeThreadScopedSettings,
+    // Revision watcher: capture the registration (its onThreadChanged
+    // drives refreshSettingsFromRemote in the real app); tests here
+    // exercise the storage-event path, so the stub just records it.
+    (watcher: { onThreadChanged?: () => unknown }) => {
+      (globalThis as any).__lastRemoteWatcher = watcher;
+      return () => {};
+    },
   );
 }
 
@@ -275,13 +285,15 @@ function mountUnpaired(
     const { activeThreadId, useChatRuntimeStore, beginThreadScopedPairing, awaitThreadScopedSettingsWrite,
       releaseHeldThreadScopedEdits, commitHeldThreadScopedEditsToTheirThread,
       getThreadSettingsEditVersion, THREAD_SETTINGS_REVISION_KEY, getStoredChatThreadReadResult, sanitizeThreadScopedSettings,
-      window } = deps;
+      watchRemoteHistory, window } = deps;
     const [pendingNewThreadId, enabled, settingsHydrated] = [null, true, true];
     const [THREAD_READ_TIMEOUT_MS, THREAD_READ_RETRIES] = [8000, 2];
     const awaitStoredChatThreadWrites = async () => {};
     const setTimeout = () => 0;
     const CHAT_HISTORY_UPDATED_EVENT = "history";
     const forgetThreadReads = () => {};
+    // The sliced source calls the sync beacons; the harness has no localStorage.
+    const beacon = () => {};
     ${source}
   })()`),
   )({
@@ -289,6 +301,12 @@ function mountUnpaired(
     activeThreadId: THREAD,
     getStoredChatThreadReadResult: read,
     sanitizeThreadScopedSettings,
+    // Revision watcher stub: record the registration so a test could
+    // drive refreshSettingsFromRemote through it; no-op unwatch.
+    watchRemoteHistory: (watcher: { onThreadChanged?: () => unknown }) => {
+      (globalThis as any).__lastRemoteWatcher = watcher;
+      return () => {};
+    },
     window,
   });
   return {
@@ -333,6 +351,85 @@ test("a remote change during the first read cannot be lost to its stale result",
     "remote edit",
     "new remote prompt applied during first pairing",
   );
+  cleanup();
+});
+
+test("the revision watcher applies a remote permission change to the open chat", async () => {
+  threadRows.reset();
+  threadRows.rows.set(THREAD, { permissionMode: "off", fullAccess: false });
+  const tab = await start("watcher-permission");
+  assert.equal(tab.state().permissionMode, "off");
+  const { cleanup } = mountUnpaired(tab, async () => ({
+    thread: { settings: threadRows.rows.get(THREAD) },
+    cacheable: true,
+  }));
+  // Pairing read lands first (effect runs sync()); let it settle.
+  await PAINT();
+  await PAINT();
+  const watcher = (globalThis as any).__lastRemoteWatcher as
+    | { onThreadChanged?: () => Promise<boolean> }
+    | undefined;
+  assert.ok(watcher?.onThreadChanged, "watcher registered");
+  // A Canopy write: permissionMode ask, Full access on.
+  threadRows.rows.set(THREAD, { permissionMode: "ask", fullAccess: true });
+  const applied = await watcher.onThreadChanged!();
+  await PAINT();
+  assert.equal(applied, true);
+  assert.equal(tab.state().permissionMode, "full", "Full access applied");
+  // And back: permissionMode auto, Full access off.
+  threadRows.rows.set(THREAD, { permissionMode: "auto", fullAccess: false });
+  assert.equal(await watcher.onThreadChanged!(), true);
+  await PAINT();
+  assert.equal(tab.state().permissionMode, "auto", "permissionMode applied");
+  cleanup();
+});
+
+test("a dialog-accepted Full access drops when Canopy writes ask/fullAccess:false", async () => {
+  threadRows.reset();
+  threadRows.rows.set(THREAD, { permissionMode: "ask", fullAccess: true });
+  const tab = await start("dialog-full-then-canopy");
+  // Dialog-accepted Full access: store permissionMode "full" with no chat grant.
+  tab.state().setPermissionMode("full");
+  await tab.mod.awaitThreadScopedSettingsWrite(THREAD);
+  assert.equal(tab.state().permissionMode, "full", "dialog Full access in force");
+  // Canopy writes ask/fullAccess:false through the revision watcher.
+  threadRows.rows.set(THREAD, { permissionMode: "ask", fullAccess: false });
+  const { cleanup } = mountUnpaired(tab, async () => ({
+    thread: { settings: threadRows.rows.get(THREAD) },
+    cacheable: true,
+  }));
+  await PAINT();
+  await PAINT();
+  const watcher = (globalThis as any).__lastRemoteWatcher as
+    | { onThreadChanged?: () => Promise<boolean> }
+    | undefined;
+  assert.ok(watcher?.onThreadChanged, "watcher registered");
+  assert.equal(await watcher.onThreadChanged!(), true);
+  await PAINT();
+  assert.equal(tab.state().permissionMode, "ask", "chip flips to Ask for approval");
+  cleanup();
+});
+
+test("Canopy's computerUse/skillsOn writes flip the desktop's mirrored toggles", async () => {
+  threadRows.reset();
+  threadRows.rows.set(THREAD, { computerUse: false, skillsOn: true });
+  const tab = await start("canopy-chip-sync");
+  // Canopy turns Computer Use on and Skills off through the revision watcher.
+  threadRows.rows.set(THREAD, { computerUse: true, skillsOn: false });
+  const { cleanup } = mountUnpaired(tab, async () => ({
+    thread: { settings: threadRows.rows.get(THREAD) },
+    cacheable: true,
+  }));
+  await PAINT();
+  await PAINT();
+  const watcher = (globalThis as any).__lastRemoteWatcher as
+    | { onThreadChanged?: () => Promise<boolean> }
+    | undefined;
+  assert.ok(watcher?.onThreadChanged, "watcher registered");
+  assert.equal(await watcher.onThreadChanged!(), true);
+  await PAINT();
+  assert.equal(tab.state().computerUseEnabled, true, "Computer Use pill follows Canopy");
+  assert.equal(tab.state().skillsSwitchOn, false, "Skills switch follows Canopy");
   cleanup();
 });
 

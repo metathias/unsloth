@@ -372,6 +372,34 @@ def test_a_merge_touches_only_the_fields_it_names(tmp_path, monkeypatch):
     assert got.permissionMode == "ask"
 
 
+def test_computer_use_and_skills_ride_the_thread_snapshot(tmp_path, monkeypatch):
+    """Canopy sync: the two chips that live outside the runtime store still travel
+    with the thread, so a tap on either stays in sync with the desktop's pill."""
+    _reset_studio_db(tmp_path, monkeypatch)
+    studio_db.upsert_chat_thread(_thread())
+
+    payload = ChatThreadPatch(
+        settingsPatch = {"computerUse": True, "skillsOn": False}
+    )
+    patch = payload.model_dump(exclude_unset = True)
+    settings_write = _settings_write_from_patch(patch)
+    studio_db.update_chat_thread("thread-1", patch, settings_write = settings_write)
+
+    got = thread_from_row(studio_db.get_chat_thread("thread-1")).settings
+    assert got.computerUse is True
+    assert got.skillsOn is False
+
+    # A later merge of one field spares the other.
+    payload = ChatThreadPatch(settingsPatch = {"computerUse": False})
+    patch = payload.model_dump(exclude_unset = True)
+    settings_write = _settings_write_from_patch(patch)
+    studio_db.update_chat_thread("thread-1", patch, settings_write = settings_write)
+
+    got = thread_from_row(studio_db.get_chat_thread("thread-1")).settings
+    assert got.computerUse is False
+    assert got.skillsOn is False
+
+
 def test_a_merge_also_spares_an_unreadable_key(tmp_path, monkeypatch):
     _reset_studio_db(tmp_path, monkeypatch)
     studio_db.upsert_chat_thread(_thread())

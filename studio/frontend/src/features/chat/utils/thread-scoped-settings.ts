@@ -47,6 +47,10 @@ export interface ThreadScopedSettings
   webFetchToolsEnabled?: boolean;
   deepResearchEnabled?: boolean;
   mcpEnabledForChat?: boolean;
+  /** Computer Use (cursor tool) toggle, synced like MCP so a Canopy tap moves the pill. */
+  computerUse?: boolean;
+  /** Skills switch (true = on, false = off; null = follow enabled-count). */
+  skillsOn?: boolean;
   permissionMode?: ThreadPermissionMode;
   /** Full access granted to this chat. Not a store field: the store reads and writes it itself. */
   fullAccess?: boolean;
@@ -101,6 +105,8 @@ const THREAD_SCOPED_BOOLEAN_KEYS = [
   "webFetchToolsEnabled",
   "deepResearchEnabled",
   "mcpEnabledForChat",
+  "computerUse",
+  "skillsOn",
   "ragEnabled",
 ] as const satisfies readonly (keyof ThreadScopedSettings)[];
 

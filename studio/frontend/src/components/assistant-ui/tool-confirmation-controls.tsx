@@ -141,7 +141,15 @@ export function ToolConfirmationControls({
           setFailure("retry");
         }
       } catch (err) {
-        setFailure(err instanceof ToolApprovalGoneError ? "gone" : "retry");
+        if (err instanceof ToolApprovalGoneError) {
+          // The backend already settled this call (expired or cancelled); the
+          // tool_end carries the record. Dismiss the card instead of leaving
+          // dead buttons that read as a hung generation.
+          setDecided(true);
+          clearToolConfirmation(toolCallId);
+        } else {
+          setFailure("retry");
+        }
       } finally {
         setPending(null);
       }
@@ -163,6 +171,15 @@ export function ToolConfirmationControls({
       void resolve("allow", false, !!chatFullAccess);
     }
   }, [showControls, autoAllowed, chatFullAccess, pending, failed, resolve]);
+
+  // A remembered auto-allow that hit a settled approval likewise leaves a dead
+  // card; dismiss it the same way, since tool_end carries the record.
+  useEffect(() => {
+    if (failure === "gone" && pending === null && toolCallId) {
+      setDecided(true);
+      clearToolConfirmation(toolCallId);
+    }
+  }, [failure, pending, toolCallId, clearToolConfirmation]);
 
   // Chords only while this card asks and the chat is visible; with a second request parked, both
   // cards fall back to buttons.

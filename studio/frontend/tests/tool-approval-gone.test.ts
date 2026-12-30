@@ -131,12 +131,16 @@ const CONTROLS = await import("node:fs").then((fs) =>
   ),
 );
 
-test("the gone case gets its own copy and does not tell the user to retry", () => {
-  assert.match(CONTROLS, /This request is no longer waiting for an answer\./);
+test("a gone decision dismisses the card: the backend already settled, and tool_end carries the record", () => {
   assert.match(
     CONTROLS,
-    /failure === "gone"/,
-    "the two failure kinds must stay distinguishable at the card",
+    /if \(err instanceof ToolApprovalGoneError\) \{[\s\S]*?clearToolConfirmation\(toolCallId\)/,
+    "a 404 on a manual decision must dismiss the card, not leave dead buttons",
+  );
+  assert.match(
+    CONTROLS,
+    /if \(failure === "gone" && pending === null && toolCallId\) \{[\s\S]*?clearToolConfirmation\(toolCallId\)/,
+    "a remembered auto-allow that hit a settled approval must dismiss the same way",
   );
 });
 

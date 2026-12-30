@@ -16,6 +16,11 @@ _DECISION_TIMEOUT = 3600.0
 # Durable approval wait before auto-deny. 0 denies at the first 500ms poll, not instantly.
 _PARK_TIMEOUT_DEFAULT_S = 300.0
 
+# Absolute cap on an attended durable park: a follower heartbeat resets the park
+# ceiling, so without this an open-but-forgotten tab parks the run until the
+# 3600s backstop. Deliberation still outlives the unattended ceiling by 3x.
+_ATTENDED_PARK_TIMEOUT_DEFAULT_S = 900.0
+
 
 def _park_timeout_from_env() -> float:
     """Read once at import so a run cannot change it mid-flight; a bad value falls back, never raises."""
@@ -40,6 +45,31 @@ def _park_timeout_from_env() -> float:
 
 
 _PARK_TIMEOUT_S = _park_timeout_from_env()
+
+
+def _attended_park_timeout_from_env() -> float:
+    """Read once at import; a bad value falls back, never raises."""
+    raw = os.environ.get("UNSLOTH_STUDIO_TOOL_APPROVAL_ATTENDED_TIMEOUT_S")
+    if raw is None or not raw.strip():
+        return _ATTENDED_PARK_TIMEOUT_DEFAULT_S
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        print(
+            f"[unsloth] UNSLOTH_STUDIO_TOOL_APPROVAL_ATTENDED_TIMEOUT_S={raw!r} is not a number; "
+            f"using {_ATTENDED_PARK_TIMEOUT_DEFAULT_S:g}s",
+        )
+        return _ATTENDED_PARK_TIMEOUT_DEFAULT_S
+    if value != value or value in (float("inf"), float("-inf")) or value < 0:
+        print(
+            f"[unsloth] UNSLOTH_STUDIO_TOOL_APPROVAL_ATTENDED_TIMEOUT_S={raw!r} is out of range; "
+            f"using {_ATTENDED_PARK_TIMEOUT_DEFAULT_S:g}s",
+        )
+        return _ATTENDED_PARK_TIMEOUT_DEFAULT_S
+    return value
+
+
+_ATTENDED_PARK_TIMEOUT_S = _attended_park_timeout_from_env()
 
 # Far under the lease timeout (1200s), far over the 0.5s poll: one small write every half minute.
 _LEASE_RENEW_EVERY_S = 30.0
@@ -228,7 +258,11 @@ def wait_tool_decision(
             if total >= _DECISION_TIMEOUT:
                 return _settle("deny", DECISION_EXPIRED)
             if run_subscribers.is_attended(run_id, account_id):
-                # Someone is watching, so this is deliberation, not abandonment.
+                # Someone is watching, so this is deliberation, not abandonment --
+                # but only up to the attended cap, or a forgotten tab hangs the run
+                # until the 3600s backstop and the card outlives the decision.
+                if total >= _ATTENDED_PARK_TIMEOUT_S:
+                    return _settle("deny", DECISION_EXPIRED)
                 waited = 0.0
                 # Renew the RUN lease too, or the sweeper settles it at 1200s and cancels the wait.
                 if renew_lease is not None and (

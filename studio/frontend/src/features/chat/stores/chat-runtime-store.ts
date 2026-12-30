@@ -17,9 +17,12 @@ import {
   type ChatFullAccessGrants,
 } from "../utils/chat-full-access.ts";
 import { forgetThreadReads } from "../api/thread-read-cache.ts";
+import { playApprovalChime } from "../utils/approval-sound";
 import type { ImageDisclosure } from "../api/mcp-image";
 import type { SandboxPaths } from "../utils/sandbox-paths";
 import type { ComputerUseAsk } from "../../computer-use/summary";
+import { useComputerUseStore } from "../../computer-use/store";
+import { useSkillsSwitchStore, registerSkillsSwitchThreadCapture, setApplyingRemoteSkillsSwitch } from "../stores/skills-switch-store";
 import {
   mirrorHfTokenInto,
   useHfTokenStore,
@@ -988,7 +991,11 @@ function readThreadScopedValue(
   }
   return isThreadScopedParamKey(key)
     ? state.params[key]
-    : (state as Record<string, unknown>)[key];
+    : key === "computerUse"
+      ? state.computerUseEnabled
+      : key === "skillsOn"
+        ? state.skillsSwitchOn
+        : (state as Record<string, unknown>)[key];
 }
 
 function readThreadScopedSettings(
@@ -3054,6 +3061,10 @@ type ChatRuntimeStore = {
   // backend reads per call: web_search returns images for inline model output.
   searchImages: boolean;
   mcpEnabledForChat: boolean;
+  /** Computer Use (cursor tool) toggle; mirrored to useComputerUseStore on apply. */
+  computerUseEnabled: boolean;
+  /** Skills switch; mirrored to useSkillsSwitchStore on apply. */
+  skillsSwitchOn: boolean;
   ragEnabled: boolean;
   /** The files panel's X: hides the panel while retrieval stays on; turning RAG on or picking a source shows it again. */
   ragPanelHidden: boolean;
@@ -3356,6 +3367,8 @@ type ChatRuntimeStore = {
   setAllowArtifactNetworkAccess: (enabled: boolean) => void;
   setSearchImages: (enabled: boolean) => void;
   setMcpEnabledForChat: (enabled: boolean) => void;
+  setComputerUseEnabled: (enabled: boolean) => void;
+  setSkillsSwitchOn: (enabled: boolean) => void;
   setConfirmToolCalls: (enabled: boolean) => void;
   setBypassPermissions: (enabled: boolean) => void;
   setPermissionMode: (mode: PermissionMode) => void;
@@ -5080,6 +5093,8 @@ export const useChatRuntimeStore = create<ChatRuntimeStore>((set, get) => ({
   ),
   searchImages: loadBool(CHAT_SEARCH_IMAGES_KEY, false),
   mcpEnabledForChat: loadBool(CHAT_MCP_ENABLED_KEY, false),
+  computerUseEnabled: false,
+  skillsSwitchOn: true,
   // mirrors permissionMode so both controls agree on load.
   confirmToolCalls:
     INITIAL_PERMISSION_MODE === "ask" || INITIAL_PERMISSION_MODE === "auto",
@@ -6058,9 +6073,10 @@ export const useChatRuntimeStore = create<ChatRuntimeStore>((set, get) => ({
               ...activeThreadScopedSettings,
               [key]: value,
             };
-            const enabled = value && !isPillClampedOff(state, key);
-            if (state[key] !== enabled) {
-              target[key] = enabled;
+            // Path B: keep the requested toggle in the store (see the apply
+            // path below); run payloads still clamp at load and send time.
+            if (typeof value === "boolean" && state[key] !== value) {
+              target[key] = value;
             }
           } else if (key === "reasoningEffort" && heldEffort !== undefined) {
             applied[key] = heldEffort;
@@ -6081,6 +6097,15 @@ export const useChatRuntimeStore = create<ChatRuntimeStore>((set, get) => ({
           if (underneath !== "full") {
             applied[key] = underneath;
             if (state.chatFullAccessPreviousMode !== null) nextState.chatFullAccessPreviousMode = underneath;
+            // The incoming row wins whenever it does not itself carry Full
+            // access: a dialog-accepted grant is recorded in the row
+            // (fullAccess: true), so it survives a switch, while a stale
+            // local "full" over a row that says otherwise (a Canopy flip,
+            // or the initial load) must drop here or the chip never flips.
+            if (stored !== null && stored.fullAccess !== true) {
+              target.permissionMode = underneath;
+              nextState.chatFullAccessPreviousMode = underneath;
+            }
           }
           continue;
         }
@@ -6098,9 +6123,13 @@ export const useChatRuntimeStore = create<ChatRuntimeStore>((set, get) => ({
         if (value === undefined) continue;
         applied[key] = value;
         if (isClampedPillKey(key)) {
-          const enabled = value === true && !isPillClampedOff(state, key);
-          if (state[key] !== enabled) {
-            target[key] = enabled;
+          // Path B: the store keeps the REQUESTED toggle so the pill mirrors it
+          // even when the model clamps the tool off (a Canopy flip stays visible).
+          // Execution stays safe: every run payload gates on supportsTools and
+          // the provider's builtin capabilities, and withLoadedModelOverrides
+          // clamps the clamped keys again at load.
+          if (typeof value === "boolean" && state[key] !== value) {
+            target[key] = value;
           }
           continue;
         }
@@ -6158,6 +6187,27 @@ export const useChatRuntimeStore = create<ChatRuntimeStore>((set, get) => ({
     });
     if (threadId !== null) restoreSavedChatFullAccess(threadId, savedFullAccess, options?.fromRemote);
     else applyRememberedModelPills(get());
+    // Computer Use and Skills live in their own persisted stores, so a
+    // thread-scoped apply must mirror them here or a Canopy tap would move
+    // the DB row without moving the desktop pill. Only a remote apply drives
+    // them: a local apply must not fight the store the user just toggled.
+    if (options?.fromRemote) {
+      const computerUse = (settings as { computerUse?: unknown } | null)?.computerUse;
+      if (typeof computerUse === "boolean" && computerUse !== get().computerUseEnabled) {
+        useComputerUseStore.getState().setEnabled(computerUse);
+        set(() => ({ computerUseEnabled: computerUse }));
+      }
+      const skillsOn = (settings as { skillsOn?: unknown } | null)?.skillsOn;
+      if (typeof skillsOn === "boolean" && skillsOn !== get().skillsSwitchOn) {
+        setApplyingRemoteSkillsSwitch(true);
+        try {
+          useSkillsSwitchStore.getState().setOn(skillsOn);
+        } finally {
+          setApplyingRemoteSkillsSwitch(false);
+        }
+        set(() => ({ skillsSwitchOn: skillsOn }));
+      }
+    }
   },
   setActiveProjectId: (activeProjectId) => set({ activeProjectId }),
   setIncognito: (incognito) => {
@@ -6665,6 +6715,24 @@ export const useChatRuntimeStore = create<ChatRuntimeStore>((set, get) => ({
         queuedSettingsEpoch: state.queuedSettingsEpoch + 1,
       };
     }),
+  // Computer Use and Skills live in their own persisted stores; the runtime
+  // store mirrors them so the thread-scoped sync path can drive both ends.
+  setComputerUseEnabled: (enabled) => {
+    useComputerUseStore.getState().setEnabled(enabled);
+    captureThreadScopedEdit("computerUse", null, enabled);
+    set((state) => ({
+      computerUseEnabled: enabled,
+      queuedSettingsEpoch: state.queuedSettingsEpoch + 1,
+    }));
+  },
+  setSkillsSwitchOn: (enabled) => {
+    useSkillsSwitchStore.getState().setOn(enabled);
+    captureThreadScopedEdit("skillsOn", null, enabled);
+    set((state) => ({
+      skillsSwitchOn: enabled,
+      queuedSettingsEpoch: state.queuedSettingsEpoch + 1,
+    }));
+  },
   setConfirmToolCalls: (confirmToolCalls) =>
     set((state) => {
       saveBool(CHAT_CONFIRM_TOOL_CALLS_KEY, confirmToolCalls);
@@ -6866,22 +6934,30 @@ export const useChatRuntimeStore = create<ChatRuntimeStore>((set, get) => ({
     toolName,
     sandboxPaths,
   ) =>
-    set((state) => ({
-      toolConfirmations: {
-        ...state.toolConfirmations,
-        [toolCallId]: {
-          approvalId,
-          sessionId,
-          autoAllowKey,
-          threadId,
-          imageDisclosure,
-          runId,
-          computerUse,
-          toolName,
-          sandboxPaths,
+    set((state) => {
+      // A genuinely new approval (not a re-registration of a card that
+      // already exists) gets an audible alert: the card is easy to miss
+      // when the window is not focused, and a parked call times out.
+      if (!Object.prototype.hasOwnProperty.call(state.toolConfirmations, toolCallId)) {
+        playApprovalChime();
+      }
+      return {
+        toolConfirmations: {
+          ...state.toolConfirmations,
+          [toolCallId]: {
+            approvalId,
+            sessionId,
+            autoAllowKey,
+            threadId,
+            imageDisclosure,
+            runId,
+            computerUse,
+            toolName,
+            sandboxPaths,
+          },
         },
-      },
-    })),
+      };
+    }),
   clearToolConfirmation: (toolCallId) =>
     set((state) => {
       if (
@@ -7378,6 +7454,12 @@ export const useChatRuntimeStore = create<ChatRuntimeStore>((set, get) => ({
       };
     }),
 }));
+
+// A Skills toggle from any surface (pill X, + menu, command palette) also
+// lands on the open thread's snapshot, so Canopy stays in sync both ways.
+registerSkillsSwitchThreadCapture((field, value) => {
+  captureThreadScopedEdit(field, null, value);
+});
 
 const clearChatFullAccessOnAuthChange = () => useChatRuntimeStore.getState().clearChatFullAccessGrants();
 if (typeof window !== "undefined" && typeof window.addEventListener === "function") {

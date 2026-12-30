@@ -108,10 +108,22 @@ export function reconcileOrdinarySavedMessagesInExport(
 ): { messages: ExportedMessageRepository["messages"]; changed: boolean } {
   const storedById = new Map(storedMessages.map((message) => [message.id, message]));
   let changed = false;
-  const messages = exported.messages.map((item) => {
-    const stored = storedById.get(item.message.id);
+  const messages = exported.messages.map((rawItem) => {
+    const stored = storedById.get(rawItem.message.id);
     if (!stored) {
-      return item;
+      return rawItem;
+    }
+    // Adopt the stored parent when an external writer (e.g. a tablet
+    // send) chained onto the then-head: without this the view keeps a
+    // stale fork and the external turns stay invisible even though
+    // their rows are present. Stored parents are authoritative.
+    let item = rawItem;
+    if (
+      stored.parentId != null &&
+      stored.parentId !== (item.parentId ?? null)
+    ) {
+      changed = true;
+      item = { ...item, parentId: stored.parentId };
     }
     if (
       !shouldReconcileOrdinaryStoredAssistant({
@@ -350,7 +362,13 @@ export function reconcileOrdinarySavedMessagesInView(
     const regrown = topology
       ? appendExternalStoredTurns(topology, storedMessages, options.toThreadMessage, undefined, true)
       : null;
-    thread.import(regrown ?? topology ?? extended ?? patched);
+    const final = regrown ?? topology ?? extended ?? patched;
+    // Parent adoption can reorder the tree; assistant-ui import
+    // requires parents first.
+    const ordered = orderParentsFirst(
+      final.messages.map((item) => ({ id: item.message.id, parentId: item.parentId, item })),
+    ).map(({ item }) => item);
+    thread.import({ ...final, messages: ordered });
     return true;
   } catch {
     return false;

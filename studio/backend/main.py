@@ -526,6 +526,7 @@ from routes import (
     youtube_router,
 )
 import routes.browser as _browser_routes
+from routes.canopy import router as canopy_router
 from routes.llama import router as llama_router
 from routes.engines import router as engines_router
 from routes.llama_compat import is_engine_probe_path, router as llama_compat_router
@@ -1154,6 +1155,16 @@ async def lifespan(app: FastAPI):
 
     app.state.chat_generation_supervisor = ChatGenerationSupervisor(app)
 
+    # Canopy (tablet companion) servers come up with Studio; supervision
+    # is owned here instead of a separate watchdog process. Best-effort:
+    # a missing Canopy checkout only logs, never blocks startup.
+    try:
+        from core import canopy_supervisor
+
+        canopy_supervisor.start()
+    except Exception as exc:
+        _lifespan_log.warning("canopy supervisor failed to start: %s", exc)
+
     # Idle auto-unload loop (no-op unless the OpenAI auto-unload TTL is set).
     from core.inference.llama_keepwarm import idle_unload_loop, sweep_slot_save_dir
 
@@ -1271,6 +1282,13 @@ async def lifespan(app: FastAPI):
     from state import unattended_runs as _unattended_runs
 
     await _unattended_runs.stop()
+
+    try:
+        from core import canopy_supervisor
+
+        canopy_supervisor.stop()
+    except Exception as exc:
+        _lifespan_log.warning("canopy supervisor stop failed: %s", exc)
 
     _research_supervisor = getattr(app.state, "research_supervisor", None)
     if _research_supervisor is not None:
@@ -2373,6 +2391,7 @@ app.include_router(
 app.include_router(training_router, prefix = "/api/train", tags = ["training"])
 app.include_router(models_router, prefix = "/api/models", tags = ["models"])
 app.include_router(chat_history_router, prefix = "/api/chat", tags = ["chat"])
+app.include_router(canopy_router, prefix = "/api/canopy", tags = ["canopy"])
 app.include_router(chat_export_router, prefix = "/api/chat-export", tags = ["chat"])
 app.include_router(research_runs_router, prefix = "/api/chat/research-runs", tags = ["research-runs"])
 app.include_router(

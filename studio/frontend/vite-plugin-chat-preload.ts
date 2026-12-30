@@ -40,6 +40,10 @@ function staticClosure(
 export function chatPreloadScript(files: string[]): string {
   return `(function () {
   try {
+    // Canopy diagnostic: proves this bundle loaded, before any module runs.
+    localStorage.setItem("unsloth_canopy_sync_debug_preload", String(Date.now()));
+  } catch (error) {}
+  try {
     var path = location.pathname;
     // Mirrors main.tsx: hasAuthToken() and getPostAuthRoute() === "/chat", where the single-user
     // Desktop app goes to Chat even with a password change pending.
