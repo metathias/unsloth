@@ -43,7 +43,7 @@ log = logging.getLogger(__name__)
 
 AUTOSTART_SETTING_KEY = "canopy_autostart"
 DIR_SETTING_KEY = "canopy_dir"
-DEFAULT_DIR = r"D:\MetaRepo\SunAndMoon\tabletmic\receiver"
+DEFAULT_DIR = r"D:\MetaRepo\SunAndMoon\canopy\receiver"
 POLL_INTERVAL_S = 15.0
 
 # (name, port, argv suffix) -- receiver plays into VB-Cable "CABLE Input"
